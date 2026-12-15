@@ -10,6 +10,8 @@ services:
       - HOST_IP=${HOST_IP:-}
     volumes:
       - hook-data:/data
+      # host timezone for audit/stats day buckets (container defaults to UTC)
+      - /etc/localtime:/etc/localtime:ro
     restart: unless-stopped
 
 volumes:

@@ -23,7 +23,7 @@ type ServiceTemplate struct {
 	ID      string   `json:"id"`    // param name / hook tag
 	Title   string   `json:"title"` // param description
 	Group   string   `json:"group"`
-	Domains []string `json:"domains"`          // FQDNs: dns/static NXDOMAIN + address-list entries
+	Domains []string `json:"domains"`          // FQDNs: address-list entries + FWD harvesters + SNI rules
 	Ranges  []string `json:"ranges,omitempty"` // static CIDRs (game server networks etc.)
 }
 

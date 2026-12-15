@@ -31,7 +31,12 @@ func NewAuditLog(path string, maxSize int) *AuditLog {
 		done:    make(chan struct{}),
 	}
 	if raw, err := os.ReadFile(path); err == nil {
-		json.Unmarshal(raw, &a.entries)
+		if err := json.Unmarshal(raw, &a.entries); err != nil {
+			// Keep the broken file instead of overwriting it on the next flush
+			log.Printf("ERROR: %s is corrupt (%v), moved to %s.bak", path, err, path)
+			os.Rename(path, path+".bak")
+			a.entries = nil
+		}
 	}
 	go a.flushLoop()
 	return a
@@ -165,7 +170,9 @@ func (a *AuditLog) StatsFiltered(days int) FilteredStats {
 
 	now := time.Now()
 	loc := now.Location()
-	cutoff := now.AddDate(0, 0, -days).Unix()
+	// Calendar-day window matching the bars: local midnight of the first day
+	y, m, d := now.AddDate(0, 0, -(days - 1)).Date()
+	cutoff := time.Date(y, m, d, 0, 0, 0, 0, loc).Unix()
 
 	// date → param → count
 	daily := make(map[string]map[string]int)
@@ -246,7 +253,7 @@ func (a *AuditLog) save() {
 		log.Printf("ERROR: failed to marshal audit log: %v", err)
 		return
 	}
-	if err := os.WriteFile(a.path, raw, 0644); err != nil {
+	if err := writeFileAtomic(a.path, raw); err != nil {
 		log.Printf("ERROR: failed to write %s: %v", a.path, err)
 	}
 }

@@ -13,20 +13,21 @@
 # Kid-control:      set name to "hook:<param-name>"     (enabled=true → rule disabled → child unrestricted)
 #                   Kid-control has INVERTED logic: disabling the kid-control rule
 #                   removes schedule restrictions, giving the child full access.
-# DNS static:       set comment to "hook:<param-name>"  (enabled=true → entry active)
+# DNS static:       set comment to "hook:<param-name>"  (enabled=true → entry active,
+#                   DNS cache is flushed once per cycle after a toggle)
 #
-# Domain blocking convention — one hook:<name> toggles a PAIR of rules:
-#   1. /ip/dns/static add name=example.com type=NXDOMAIN match-subdomain=yes comment="hook:<name>"
-#      (clients using router DNS stop resolving the domain; cache is flushed on toggle)
-#   2. /ip/firewall/filter add chain=forward dst-address-list=<list> action=drop comment="hook:<name>"
-#      where the address-list holds FQDN entries (/ip/firewall/address-list add list=<list> address=example.com)
-#      — RouterOS resolves FQDNs dynamically, the existing firewall flow below
-#      handles conntrack clearing + 30s temp-block of affected clients.
+# Service templates (/mikrotik/templates.rsc, auto-imported below) block by
+# firewall drop rules tagged hook:<id> scoped to src-address-list=kids-devices;
+# their dns/static FWD entries are always-on harvesters tagged tpl:<id>, never
+# hook: (see CLAUDE.md — never generate LAN-wide NXDOMAIN).
+#
+# Param names must match ^[A-Za-z0-9_.-]+$ (the server enforces it): they go
+# into http headers where a comma is the header separator.
 
 # --- Configuration (edit these) ---
 :local url "http://your-server:8080/api/state"
 :local token ""
-:local scriptVersion "25"
+:local scriptVersion "26"
 
 # Set by applyRule when a /ip/dns/static entry actually changes state.
 # Used after the main scan to flush DNS cache at most once per cycle.
@@ -42,15 +43,23 @@
 # value bricked every fetch in v21/v22). Guards: type, sane length, no
 # commas (legacy value from v21/v22). No && with possibly-unset globals —
 # RouterOS does not short-circuit; nested :if only.
+# "-" = scan ran and found nothing (server clears its stale list); no
+# header at all = not known yet (first run after reboot/install).
 :local content ""
 :local seenHdr ""
 :global remoteHookSeen
 :if ([:typeof $remoteHookSeen] = "str") do={
-    :if ([:len $remoteHookSeen] > 0) do={
+    :if ([:len $remoteHookSeen] = 0) do={
+        :set seenHdr ",X-Seen-Params: -"
+    } else={
         :if ([:len $remoteHookSeen] < 400) do={
             :if ([:typeof [:find $remoteHookSeen ","]] != "num") do={
                 :set seenHdr ",X-Seen-Params: $remoteHookSeen"
+            } else={
+                :log warning "remote-hook: seen-params has a comma, not reported"
             }
+        } else={
+            :log warning "remote-hook: seen-params too long, not reported"
         }
     }
 }
@@ -58,11 +67,13 @@
 # X-Kid-Schedule reports the schedule of kid-control users tagged hook:*
 # so the UI can show today's allowed windows. Per user:
 #   <param>/<flags>/<mon>/<tue>/<wed>/<thu>/<fri>/<sat>/<sun>
-# users ";"-joined, flags: d=disabled p=paused b=blocked (now), a day is
+# users ";"-joined, flags: d=disabled p=paused, a day is
 # "<startMin>-<endMin>" ranges "+"-joined (allowed + tur-* unlimited),
-# "" = no access that day, "?" = unparseable. Only [0-9a-z/;+?-] plus
-# param names — NEVER a comma (header separator) or colon. Any failure
-# here only drops the header, the fetch must still run.
+# "" = no access that day, "?" = unparseable; "-" = no hook:* users.
+# Only [0-9a-z/;+?-] plus validated param names — NEVER a comma (header
+# separator) or colon. A user with an unsafe name is skipped; users past
+# the size cap are left out. Any failure here only drops the header —
+# the fetch must still run.
 :local kidHdr ""
 :do {
     :local rangeMin do={
@@ -85,31 +96,36 @@
         :local kend [:find $kname " " $kstart]
         :if ([:typeof $kend] != "num") do={ :set kend [:len $kname] }
         :local kparam [:pick $kname $kstart $kend]
-        :local kflags ""
-        :if ([:tostr ($rec->"disabled")] = "true") do={ :set kflags ($kflags . "d") }
-        :if ([:tostr ($rec->"paused")] = "true") do={ :set kflags ($kflags . "p") }
-        :if ([:tostr ($rec->"blocked")] = "true") do={ :set kflags ($kflags . "b") }
-        :local kline "$kparam/$kflags"
-        :foreach kday in={"mon";"tue";"wed";"thu";"fri";"sat";"sun"} do={
-            :local kmain [$rangeMin v=($rec->$kday)]
-            :local ktur [$rangeMin v=($rec->("tur-" . $kday))]
-            :local kval $kmain
-            :if ([:len $ktur] > 0) do={
-                :if ([:len $kval] > 0) do={ :set kval ($kval . "+") }
-                :set kval ($kval . $ktur)
-            }
-            :set kline ($kline . "/" . $kval)
-        }
-        :if ([:len $kidAll] > 0) do={ :set kidAll ($kidAll . ";") }
-        :set kidAll ($kidAll . $kline)
-    }
-    :if ([:len $kidAll] > 0) do={
-        :if ([:len $kidAll] < 900) do={
-            :if ([:typeof [:find $kidAll ","]] != "num") do={
-                :if ([:typeof [:find $kidAll ":"]] != "num") do={
-                    :set kidHdr ",X-Kid-Schedule: $kidAll"
+        :if ($kparam ~ "^[A-Za-z0-9_.-]+\$") do={
+            :local kflags ""
+            :if ([:tostr ($rec->"disabled")] = "true") do={ :set kflags ($kflags . "d") }
+            :if ([:tostr ($rec->"paused")] = "true") do={ :set kflags ($kflags . "p") }
+            :local kline "$kparam/$kflags"
+            :foreach kday in={"mon";"tue";"wed";"thu";"fri";"sat";"sun"} do={
+                :local kmain [$rangeMin v=($rec->$kday)]
+                :local ktur [$rangeMin v=($rec->("tur-" . $kday))]
+                :local kval $kmain
+                :if ([:len $ktur] > 0) do={
+                    :if ([:len $kval] > 0) do={ :set kval ($kval . "+") }
+                    :set kval ($kval . $ktur)
                 }
+                :set kline ($kline . "/" . $kval)
             }
+            # size cap: keep the header short, leave further users out
+            :if (([:len $kidAll] + [:len $kline]) < 600) do={
+                :if ([:len $kidAll] > 0) do={ :set kidAll ($kidAll . ";") }
+                :set kidAll ($kidAll . $kline)
+            } else={
+                :log warning "remote-hook: kid schedule for $kparam not reported (size cap)"
+            }
+        } else={
+            :log warning "remote-hook: kid-control user name unsafe for headers, skipped"
+        }
+    }
+    :if ([:len $kidAll] = 0) do={ :set kidAll "-" }
+    :if ([:typeof [:find $kidAll ","]] != "num") do={
+        :if ([:typeof [:find $kidAll ":"]] != "num") do={
+            :set kidHdr ",X-Kid-Schedule: $kidAll"
         }
     }
 } on-error={
@@ -524,50 +540,57 @@
     # Kids are kid-control users named "hook:*"; their devices are bound by
     # MAC, IPs come from DHCP leases (incl. reservations of offline devices).
     # Synced entries carry comment "kc:auto"; manual entries are never touched.
-    :local kidsDesired [:toarray ""]
-    :foreach kdev in=[/ip/kid-control/device find where user~"hook:"] do={
-        :local kmac ""
-        :do { :set kmac [:tostr [/ip/kid-control/device get $kdev mac-address]] } on-error={}
-        :if ([:len $kmac] > 0) do={
-            :foreach klease in=[/ip/dhcp-server/lease find where mac-address=$kmac] do={
-                :local kip ""
-                :do { :set kip [:tostr [/ip/dhcp-server/lease get $klease address]] } on-error={}
-                :if ([:len $kip] > 0) do={
-                    :set kidsDesired [$appendUnique arr=$kidsDesired item=$kip]
+    # Guarded: an error here must not skip seen-publish, template import,
+    # auto-update and the lock release below.
+    :do {
+        :local kidsDesired [:toarray ""]
+        :foreach kdev in=[/ip/kid-control/device find where user~"hook:"] do={
+            :local kmac ""
+            :do { :set kmac [:tostr [/ip/kid-control/device get $kdev mac-address]] } on-error={}
+            :if ([:len $kmac] > 0) do={
+                :foreach klease in=[/ip/dhcp-server/lease find where mac-address=$kmac] do={
+                    :local kip ""
+                    :do { :set kip [:tostr [/ip/dhcp-server/lease get $klease address]] } on-error={}
+                    :if ([:len $kip] > 0) do={
+                        :set kidsDesired [$appendUnique arr=$kidsDesired item=$kip]
+                    }
                 }
             }
         }
-    }
-    :foreach kentry in=[/ip/firewall/address-list find where list="kids-devices" && comment="kc:auto"] do={
-        :local kaddr ""
-        :do { :set kaddr [:tostr [/ip/firewall/address-list get $kentry address]] } on-error={}
-        :local kkeep false
-        :foreach kd in=$kidsDesired do={
-            :if ($kd = $kaddr) do={ :set kkeep true }
-        }
-        :if (!$kkeep) do={
-            :do {
-                /ip/firewall/address-list remove $kentry
-                :log info "remote-hook: kids-devices removed stale $kaddr"
-            } on-error={}
-        }
-    }
-    :foreach kd in=$kidsDesired do={
-        :if ([:len $kd] > 0) do={
-            :if ([:len [/ip/firewall/address-list find where list="kids-devices" && address=$kd]] = 0) do={
+        :foreach kentry in=[/ip/firewall/address-list find where list="kids-devices" && comment="kc:auto"] do={
+            :local kaddr ""
+            :do { :set kaddr [:tostr [/ip/firewall/address-list get $kentry address]] } on-error={}
+            :local kkeep false
+            :foreach kd in=$kidsDesired do={
+                :if ($kd = $kaddr) do={ :set kkeep true }
+            }
+            :if (!$kkeep) do={
                 :do {
-                    /ip/firewall/address-list add list=kids-devices address=$kd comment="kc:auto"
-                    :log info "remote-hook: kids-devices added $kd"
+                    /ip/firewall/address-list remove $kentry
+                    :log info "remote-hook: kids-devices removed stale $kaddr"
                 } on-error={}
             }
         }
+        :foreach kd in=$kidsDesired do={
+            :if ([:len $kd] > 0) do={
+                :if ([:len [/ip/firewall/address-list find where list="kids-devices" && address=$kd]] = 0) do={
+                    :do {
+                        /ip/firewall/address-list add list=kids-devices address=$kd comment="kc:auto"
+                        :log info "remote-hook: kids-devices added $kd"
+                    } on-error={}
+                }
+            }
+        }
+    } on-error={
+        :log warning "remote-hook: kids-devices sync failed"
     }
 
     # --- Publish rule inventory for the next run's X-Seen-Params header ---
     # ";"-joined: a comma would split the header value into bogus headers
+    # Only header-safe tags (a bad one would drop the whole header).
     :local seenJoined ""
     :foreach s in=$remoteHookSeenNew do={
-        :if ([:len $s] > 0) do={
+        :if ([:tostr $s] ~ "^[A-Za-z0-9_.-]+\$") do={
             :if ([:len $seenJoined] > 0) do={ :set seenJoined ($seenJoined . ";") }
             :set seenJoined ($seenJoined . $s)
         }
@@ -589,20 +612,36 @@
             }
         }
     }
+    # A failed import of the same hash is retried at most every 5 min
+    # (each attempt writes the file to flash).
     :global remoteHookTplHash
+    :global remoteHookTplFailHash
+    :global remoteHookTplFailAt
     :local curTplHash ""
     :if ([:typeof $remoteHookTplHash] = "str") do={ :set curTplHash $remoteHookTplHash }
-    :if ([:len $tplHash] > 0 && $tplHash != $curTplHash) do={
+    :local tplRetryOk true
+    :if ([:typeof $remoteHookTplFailHash] = "str") do={
+        :if ($remoteHookTplFailHash = $tplHash) do={
+            :if ([:typeof $remoteHookTplFailAt] = "time") do={
+                :if (($nowUptime - $remoteHookTplFailAt) < 5m) do={ :set tplRetryOk false }
+            }
+        }
+    }
+    :if ([:len $tplHash] > 0 && $tplHash != $curTplHash && $tplRetryOk) do={
         :log info "remote-hook: templates changed, importing"
         :local tplBaseUrl [:pick $url 0 [:find $url "/api/state"]]
         :do {
             /tool/fetch url="$tplBaseUrl/mikrotik/templates.rsc?imported=1" dst-path=remote-hook-templates.rsc duration=15
             /import file-name=remote-hook-templates.rsc
             :set remoteHookTplHash $tplHash
+            :set remoteHookTplFailHash
             :log info "remote-hook: templates imported ($tplHash)"
         } on-error={
-            :log warning "remote-hook: template import failed"
+            :set remoteHookTplFailHash $tplHash
+            :set remoteHookTplFailAt $nowUptime
+            :log warning "remote-hook: template import failed (retry in 5m)"
         }
+        :do { /file/remove remote-hook-templates.rsc } on-error={}
     }
 
     # --- Auto-update script if server signals new version ---
@@ -618,14 +657,25 @@
         :local rscUrl "$baseUrl/mikrotik/remote-hook.rsc"
         :local newScript ""
         :do {
-            :set newScript ([/tool/fetch url=$rscUrl output=user as-value duration=10]->"data")
+            :if ($token != "") do={
+                :set newScript ([/tool/fetch url=$rscUrl http-header-field="Authorization: Bearer $token" output=user as-value duration=10]->"data")
+            } else={
+                :set newScript ([/tool/fetch url=$rscUrl output=user as-value duration=10]->"data")
+            }
         } on-error={
             :log warning "remote-hook: failed to download updated script"
         }
         # Apply only a complete download: a truncated script would replace
         # this one with unparseable source and kill the whole sync loop.
-        # Marker is concatenated so this line does not match itself.
+        # Also refuse a copy whose url placeholder was never substituted
+        # (server container started without HOST_IP) — it could never
+        # fetch again. Literals are concatenated so neither this line nor
+        # entrypoint.sh's sed matches them.
         :local eofMarker ("# remote-hook " . "EOF")
+        :if ([:typeof [:find $newScript ("your" . "-server")]] = "num") do={
+            :log warning "remote-hook: downloaded script has no server address (HOST_IP unset on server?), not applying"
+            :set newScript ""
+        }
         :if ([:typeof [:find $newScript $eofMarker]] = "num") do={
             :do {
                 /system/script set $scriptName source=$newScript

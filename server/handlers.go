@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -14,8 +15,7 @@ func withAuth(token string, next http.Handler) http.Handler {
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/api/") {
-			auth := r.Header.Get("Authorization")
-			if auth != "Bearer "+token {
+			if r.Header.Get("Authorization") != "Bearer "+token {
 				http.Error(w, "unauthorized", http.StatusUnauthorized)
 				return
 			}
@@ -24,181 +24,237 @@ func withAuth(token string, next http.Handler) http.Handler {
 	})
 }
 
-func writeState(w http.ResponseWriter, store *Store) {
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(store.GetState())
+// limitBody caps request bodies; all API payloads are tiny JSON objects.
+func limitBody(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+		next.ServeHTTP(w, r)
+	})
 }
 
-func handleGetState(w http.ResponseWriter, r *http.Request, store *Store, hb *Heartbeat) {
-	// Detect MikroTik fetch by User-Agent
+func writeJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(v)
+}
+
+func (a *app) writeState(w http.ResponseWriter) {
+	writeJSON(w, a.store.GetState())
+}
+
+// decode reads a JSON body into v, answering 400 on failure.
+func decode(w http.ResponseWriter, r *http.Request, v any) bool {
+	if err := json.NewDecoder(r.Body).Decode(v); err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return false
+	}
+	return true
+}
+
+// validName restricts param names and group ids. Names travel into
+// RouterOS rule tags, http headers (comma = separator) and inline JS in the
+// UI, and the router finds them by substring search in the state JSON.
+var validName = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)
+
+// reservedNames would collide with keys of the router JSON or with the
+// script's internal hook tags.
+var reservedNames = map[string]bool{
+	"params": true, "enabled": true, "templates_hash": true, "script_update": true,
+	"_temp-block": true,
+}
+
+func checkName(w http.ResponseWriter, name string) bool {
+	if !validName.MatchString(name) || reservedNames[name] {
+		http.Error(w, "invalid name: use 1-64 of A-Z a-z 0-9 _ . - (reserved names not allowed)", http.StatusBadRequest)
+		return false
+	}
+	return true
+}
+
+// maxTimerMinutes caps timers (7 days) so durations never overflow.
+const maxTimerMinutes = 7 * 24 * 60
+
+func checkMinutes(w http.ResponseWriter, minutes int) bool {
+	if minutes <= 0 || minutes > maxTimerMinutes {
+		http.Error(w, fmt.Sprintf("minutes must be 1..%d", maxTimerMinutes), http.StatusBadRequest)
+		return false
+	}
+	return true
+}
+
+// RouterReport is what the router script tells about itself in headers.
+type RouterReport struct {
+	Version string
+	Seen    []string               // nil = header absent (old script)
+	Kids    map[string]KidSchedule // nil = header absent (old script)
+}
+
+// parseRouterReport decodes the router's request headers. "-" is the
+// explicit "nothing found" value (clears stale data on the server).
+func parseRouterReport(r *http.Request) RouterReport {
+	rep := RouterReport{Version: r.Header.Get("X-Script-Version")}
+	// ";"-separated: commas are header separators in RouterOS http-header-field
+	if h := r.Header.Get("X-Seen-Params"); h == "-" {
+		rep.Seen = []string{}
+	} else if h != "" {
+		rep.Seen = strings.Split(h, ";")
+	}
+	if h := r.Header.Get("X-Kid-Schedule"); h != "" {
+		rep.Kids = parseKidSchedule(h)
+	}
+	return rep
+}
+
+func isRouter(r *http.Request) bool {
 	ua := strings.ToLower(r.Header.Get("User-Agent"))
-	isMikroTik := strings.Contains(ua, "mikrotik") || strings.Contains(ua, "routeros")
-	if !isMikroTik {
-		writeState(w, store)
+	return strings.Contains(ua, "mikrotik") || strings.Contains(ua, "routeros")
+}
+
+// routerParam is the only per-param field the router reads.
+type routerParam struct {
+	Enabled bool `json:"enabled"`
+}
+
+func (a *app) handleGetState(w http.ResponseWriter, r *http.Request) {
+	if !isRouter(r) {
+		a.writeState(w)
 		return
 	}
-	// ";"-separated: commas are header separators in RouterOS http-header-field
-	var seen []string
-	if h := r.Header.Get("X-Seen-Params"); h != "" {
-		seen = strings.Split(h, ";")
+	a.hb.Touch(parseRouterReport(r))
+	a.restoreExpired() // never hand the router a state whose timer already ran out
+	a.store.ActivatePendingTimers()
+	// Router view: name -> enabled only. The .rsc parser finds `"<name>"`
+	// by substring and reads the next "enabled", so no other string values
+	// (descriptions, groups, kinds) may appear in front of it; params go
+	// first so lookups never land on the trailing fields.
+	params := a.store.GetState().Params
+	rp := make(map[string]routerParam, len(params))
+	for k, p := range params {
+		rp[k] = routerParam{p.Enabled}
 	}
-	var kids map[string]KidSchedule
-	if h := r.Header.Get("X-Kid-Schedule"); h != "" {
-		kids = parseKidSchedule(h)
-	}
-	hb.Touch(r.Header.Get("X-Script-Version"), seen, kids)
-	store.ActivatePendingTimers()
-	// Router view: params only — the .rsc JSON parser searches substrings,
-	// extra top-level keys (groups/presets) must not reach it. params go
-	// first so param-name lookups never land on the fields below.
-	w.Header().Set("Content-Type", "application/json")
-	params := store.GetState().Params
-	resp := struct {
-		Params        map[string]Param `json:"params"`
-		TemplatesHash string           `json:"templates_hash,omitempty"`
-		ScriptUpdate  bool             `json:"script_update,omitempty"`
-	}{params, templatesHash(importedTemplates(params)), hb.IsScriptOutdated()}
-	json.NewEncoder(w).Encode(resp)
+	writeJSON(w, struct {
+		Params        map[string]routerParam `json:"params"`
+		TemplatesHash string                 `json:"templates_hash,omitempty"`
+		ScriptUpdate  bool                   `json:"script_update,omitempty"`
+	}{rp, templatesHash(importedTemplates(params)), a.hb.IsScriptOutdated()})
 }
 
-type setStateReq struct {
-	Name    string `json:"name"`
-	Enabled bool   `json:"enabled"`
+func onOff(enabled bool, on, off string) string {
+	if enabled {
+		return on
+	}
+	return off
 }
 
-func handleSetState(w http.ResponseWriter, r *http.Request, store *Store, audit *AuditLog) {
-	var req setStateReq
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "bad request", http.StatusBadRequest)
+func (a *app) handleSetState(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Name    string `json:"name"`
+		Enabled bool   `json:"enabled"`
+	}
+	if !decode(w, r, &req) {
 		return
 	}
 	if req.Name == "" {
 		http.Error(w, "name is required", http.StatusBadRequest)
 		return
 	}
-	if !store.SetParam(req.Name, req.Enabled) {
+	if !a.store.SetParam(req.Name, req.Enabled) {
 		http.Error(w, "param not found", http.StatusNotFound)
 		return
 	}
-	if req.Enabled {
-		audit.Add(req.Name, "toggle", "включён")
-	} else {
-		audit.Add(req.Name, "toggle", "выключен")
+	a.audit.Add(req.Name, "toggle", onOff(req.Enabled, "включён", "выключен"))
+	a.writeState(w)
+}
+
+func (a *app) handleSetGroup(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Name    string `json:"name"`
+		Enabled bool   `json:"enabled"`
 	}
-	writeState(w, store)
-}
-
-type groupReq struct {
-	Name    string `json:"name"`
-	Enabled bool   `json:"enabled"`
-}
-
-func handleSetGroup(w http.ResponseWriter, r *http.Request, store *Store, audit *AuditLog) {
-	var req groupReq
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "bad request", http.StatusBadRequest)
+	if !decode(w, r, &req) {
 		return
 	}
 	if req.Name == "" {
 		http.Error(w, "name is required", http.StatusBadRequest)
 		return
 	}
-	if store.SetGroup(req.Name, req.Enabled) == 0 {
+	if a.store.SetGroup(req.Name, req.Enabled) == 0 {
 		http.Error(w, "group is empty or not found", http.StatusNotFound)
 		return
 	}
-	if req.Enabled {
-		audit.Add("группа "+req.Name, "toggle", "включена")
-	} else {
-		audit.Add("группа "+req.Name, "toggle", "выключена")
+	a.audit.Add("группа "+req.Name, "toggle", onOff(req.Enabled, "включена", "выключена"))
+	a.writeState(w)
+}
+
+func (a *app) handleTimer(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Name    string `json:"name,omitempty"`
+		Group   string `json:"group,omitempty"`
+		Minutes int    `json:"minutes"`
 	}
-	writeState(w, store)
-}
-
-type timerReq struct {
-	Name    string `json:"name,omitempty"`
-	Group   string `json:"group,omitempty"`
-	Minutes int    `json:"minutes"`
-}
-
-func handleTimer(w http.ResponseWriter, r *http.Request, store *Store, audit *AuditLog) {
-	var req timerReq
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "bad request", http.StatusBadRequest)
+	if !decode(w, r, &req) {
 		return
 	}
-	if (req.Name == "") == (req.Group == "") || req.Minutes <= 0 {
-		http.Error(w, "either name or group, and minutes (>0) are required", http.StatusBadRequest)
+	if (req.Name == "") == (req.Group == "") {
+		http.Error(w, "either name or group is required", http.StatusBadRequest)
+		return
+	}
+	if !checkMinutes(w, req.Minutes) {
 		return
 	}
 	dur := time.Duration(req.Minutes) * time.Minute
 	if req.Group != "" {
-		if store.TempReleaseGroup(req.Group, dur) == 0 {
+		if a.store.TempReleaseGroup(req.Group, dur) == 0 {
 			http.Error(w, "group is empty or not found", http.StatusNotFound)
 			return
 		}
-		audit.Add("группа "+req.Group, "timer", formatDuration(req.Minutes))
+		a.audit.Add("группа "+req.Group, "timer", formatDuration(req.Minutes))
 	} else {
-		found, extended := store.TempRelease(req.Name, dur)
+		found, extended := a.store.TempRelease(req.Name, dur)
 		if !found {
 			http.Error(w, "param not found", http.StatusNotFound)
 			return
 		}
-		if extended {
-			audit.Add(req.Name, "timer", "+"+formatDuration(req.Minutes))
-		} else {
-			audit.Add(req.Name, "timer", formatDuration(req.Minutes))
-		}
+		a.audit.Add(req.Name, "timer", onOff(extended, "+", "")+formatDuration(req.Minutes))
 	}
-	writeState(w, store)
+	a.writeState(w)
 }
 
-type pauseReq struct {
-	Minutes int `json:"minutes"`
-}
-
-func handlePause(w http.ResponseWriter, r *http.Request, store *Store, audit *AuditLog) {
-	var req pauseReq
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "bad request", http.StatusBadRequest)
+func (a *app) handlePause(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Minutes int `json:"minutes"`
+	}
+	if !decode(w, r, &req) || !checkMinutes(w, req.Minutes) {
 		return
 	}
-	if req.Minutes <= 0 {
-		http.Error(w, "minutes (>0) is required", http.StatusBadRequest)
-		return
-	}
-	paused := store.PauseDevices(time.Duration(req.Minutes) * time.Minute)
+	paused := a.store.PauseDevices(time.Duration(req.Minutes) * time.Minute)
 	if len(paused) > 0 {
-		audit.Add("устройства", "pause", fmt.Sprintf("пауза %s (%d устр.)", strings.TrimPrefix(formatDuration(req.Minutes), "на "), len(paused)))
+		a.audit.Add("устройства", "pause", fmt.Sprintf("пауза %s (%d устр.)", strings.TrimPrefix(formatDuration(req.Minutes), "на "), len(paused)))
 	}
-	writeState(w, store)
+	a.writeState(w)
 }
 
-func handleResume(w http.ResponseWriter, r *http.Request, store *Store, audit *AuditLog) {
-	resumed := store.ResumeDevices()
+func (a *app) handleResume(w http.ResponseWriter, r *http.Request) {
+	resumed := a.store.ResumeDevices()
 	if len(resumed) > 0 {
-		audit.Add("устройства", "resume", fmt.Sprintf("пауза снята (%d устр.)", len(resumed)))
+		a.audit.Add("устройства", "resume", fmt.Sprintf("пауза снята (%d устр.)", len(resumed)))
 	}
-	writeState(w, store)
+	a.writeState(w)
 }
 
-type presetReq struct {
-	Name string `json:"name"`
-}
-
-func handleApplyPreset(w http.ResponseWriter, r *http.Request, store *Store, audit *AuditLog) {
-	var req presetReq
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "bad request", http.StatusBadRequest)
+func (a *app) handleApplyPreset(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Name string `json:"name"`
+	}
+	if !decode(w, r, &req) {
 		return
 	}
-	found, count := store.ApplyPreset(req.Name)
+	found, count := a.store.ApplyPreset(req.Name)
 	if !found {
 		http.Error(w, "preset not found", http.StatusNotFound)
 		return
 	}
-	audit.Add("пресет "+req.Name, "preset", fmt.Sprintf("применён (%d правил)", count))
-	writeState(w, store)
+	a.audit.Add("пресет "+req.Name, "preset", fmt.Sprintf("применён (%d правил)", count))
+	a.writeState(w)
 }
 
 func formatDuration(minutes int) string {
@@ -212,49 +268,42 @@ func formatDuration(minutes int) string {
 	}
 }
 
-type addParamReq struct {
-	Name        string `json:"name"`
-	Description string `json:"description"`
-	Kind        string `json:"kind,omitempty"`
-	Group       string `json:"group,omitempty"`
-	Inverted    bool   `json:"inverted,omitempty"` // pre-kind clients
-}
-
-func handleAddParam(w http.ResponseWriter, r *http.Request, store *Store, audit *AuditLog) {
-	var req addParamReq
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "bad request", http.StatusBadRequest)
-		return
+func (a *app) handleAddParam(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Name        string `json:"name"`
+		Description string `json:"description"`
+		Kind        string `json:"kind,omitempty"`
+		Group       string `json:"group,omitempty"`
+		Inverted    bool   `json:"inverted,omitempty"` // pre-kind clients
 	}
-	if req.Name == "" {
-		http.Error(w, "name is required", http.StatusBadRequest)
+	if !decode(w, r, &req) || !checkName(w, req.Name) {
 		return
 	}
 	if req.Kind == "" && req.Inverted {
 		req.Kind = KindDevice
 	}
-	store.AddParam(req.Name, req.Description, req.Kind, req.Group)
-	audit.Add(req.Name, "add", "создан")
-	writeState(w, store)
+	a.store.AddParam(req.Name, req.Description, req.Kind, req.Group)
+	a.audit.Add(req.Name, "add", "создан")
+	a.writeState(w)
 }
 
-func handleDeleteParam(w http.ResponseWriter, r *http.Request, store *Store, audit *AuditLog) {
+func (a *app) handleDeleteParam(w http.ResponseWriter, r *http.Request) {
 	name := r.URL.Query().Get("name")
 	if name == "" {
 		http.Error(w, "name query param is required", http.StatusBadRequest)
 		return
 	}
-	if !store.DeleteParam(name) {
+	if !a.store.DeleteParam(name) {
 		http.Error(w, "param not found", http.StatusNotFound)
 		return
 	}
-	audit.Add(name, "delete", "удалён")
-	writeState(w, store)
+	a.audit.Add(name, "delete", "удалён")
+	a.writeState(w)
 }
 
 // handleGetTemplates returns the catalog with per-item imported status.
-func handleGetTemplates(w http.ResponseWriter, r *http.Request, store *Store) {
-	params := store.GetState().Params
+func (a *app) handleGetTemplates(w http.ResponseWriter, r *http.Request) {
+	params := a.store.GetState().Params
 	type tplInfo struct {
 		ServiceTemplate
 		Imported bool `json:"imported"`
@@ -264,20 +313,16 @@ func handleGetTemplates(w http.ResponseWriter, r *http.Request, store *Store) {
 		_, imported := params[t.ID]
 		out = append(out, tplInfo{t, imported})
 	}
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(out)
+	writeJSON(w, out)
 }
 
-type importTemplatesReq struct {
-	IDs []string `json:"ids"` // empty = all
-}
-
-// handleImportTemplates creates params for the selected templates.
-// Existing params keep their state (AddParam re-classifies).
-func handleImportTemplates(w http.ResponseWriter, r *http.Request, store *Store, audit *AuditLog) {
-	var req importTemplatesReq
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "bad request", http.StatusBadRequest)
+// handleImportTemplates creates params for the selected templates (empty
+// ids = all). Existing params keep their state (AddParam re-classifies).
+func (a *app) handleImportTemplates(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		IDs []string `json:"ids"`
+	}
+	if !decode(w, r, &req) {
 		return
 	}
 	templates := selectTemplates(req.IDs)
@@ -286,19 +331,19 @@ func handleImportTemplates(w http.ResponseWriter, r *http.Request, store *Store,
 		return
 	}
 	for _, t := range templates {
-		store.AddParam(t.ID, t.Title, KindService, t.Group)
+		a.store.AddParam(t.ID, t.Title, KindService, t.Group)
 	}
-	audit.Add("шаблоны", "import", fmt.Sprintf("импортировано %d сервисов", len(templates)))
-	writeState(w, store)
+	a.audit.Add("шаблоны", "import", fmt.Sprintf("импортировано %d сервисов", len(templates)))
+	a.writeState(w)
 }
 
 // handleTemplatesRsc serves the RouterOS import script.
 // ?imported=1 — only templates imported into the app (router auto-import),
 // ?ids=a,b,c — explicit filter, otherwise the whole catalog.
-func handleTemplatesRsc(w http.ResponseWriter, r *http.Request, store *Store) {
+func (a *app) handleTemplatesRsc(w http.ResponseWriter, r *http.Request) {
 	var templates []ServiceTemplate
 	if r.URL.Query().Get("imported") != "" {
-		templates = importedTemplates(store.GetState().Params)
+		templates = importedTemplates(a.store.GetState().Params)
 	} else {
 		var ids []string
 		if q := r.URL.Query().Get("ids"); q != "" {
@@ -310,34 +355,27 @@ func handleTemplatesRsc(w http.ResponseWriter, r *http.Request, store *Store) {
 	fmt.Fprint(w, renderTemplatesRsc(templates))
 }
 
-type addGroupReq struct {
-	ID    string `json:"id"`
-	Title string `json:"title"`
-}
-
-func handleAddGroup(w http.ResponseWriter, r *http.Request, store *Store) {
-	var req addGroupReq
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "bad request", http.StatusBadRequest)
+func (a *app) handleAddGroup(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ID    string `json:"id"`
+		Title string `json:"title"`
+	}
+	if !decode(w, r, &req) || !checkName(w, req.ID) {
 		return
 	}
-	if req.ID == "" {
-		http.Error(w, "id is required", http.StatusBadRequest)
-		return
-	}
-	store.AddGroup(req.ID, req.Title)
-	writeState(w, store)
+	a.store.AddGroup(req.ID, req.Title)
+	a.writeState(w)
 }
 
-func handleDeleteGroup(w http.ResponseWriter, r *http.Request, store *Store) {
+func (a *app) handleDeleteGroup(w http.ResponseWriter, r *http.Request) {
 	id := r.URL.Query().Get("id")
 	if id == "" {
 		http.Error(w, "id query param is required", http.StatusBadRequest)
 		return
 	}
-	if !store.DeleteGroup(id) {
+	if !a.store.DeleteGroup(id) {
 		http.Error(w, "group not found or not empty", http.StatusConflict)
 		return
 	}
-	writeState(w, store)
+	a.writeState(w)
 }

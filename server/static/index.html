@@ -171,8 +171,9 @@
   .sched .sched-times { color: var(--text1); font-variant-numeric: tabular-nums; }
   .sched .sched-next { font-weight: 600; color: var(--blue); }
   .sched-bar { position: relative; height: 8px; margin-top: 6px; border-radius: 4px; background: rgba(255,59,48,.18); overflow: hidden; }
+  /* the now-marker stays inside the bar (overflow clips it) */
   .sched-bar .seg { position: absolute; top: 0; bottom: 0; background: var(--green); opacity: .75; }
-  .sched-bar .now { position: absolute; top: -2px; bottom: -2px; width: 2px; margin-left: -1px; background: var(--text1); }
+  .sched-bar .now { position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -1px; background: var(--text1); }
   .sched-ticks { display: flex; justify-content: space-between; font-size: 10px; color: var(--text3); margin-top: 2px; font-variant-numeric: tabular-nums; }
   .sched.off { opacity: .55; }
   .sched.off .sched-bar { background: var(--sep); }
@@ -901,6 +902,8 @@ const T = {
     sched_access_at: "access from {0}",
     sched_access_till_end: "access until end of day",
     sched_closed_rest: "closed until end of day",
+    sched_restrict_tomorrow: "restricted tomorrow from {0}",
+    sched_access_tomorrow: "access tomorrow from {0}",
     sched_off: "schedule not applied — restrictions lifted",
     sched_router_paused: "paused on router",
     section_devices: "Devices",
@@ -1002,6 +1005,8 @@ const T = {
     sched_access_at: "доступ с {0}",
     sched_access_till_end: "доступ до конца дня",
     sched_closed_rest: "закрыто до конца дня",
+    sched_restrict_tomorrow: "ограничение завтра с {0}",
+    sched_access_tomorrow: "доступ завтра с {0}",
     sched_off: "расписание не действует — ограничения сняты",
     sched_router_paused: "пауза на роутере",
     section_devices: "Устройства",
@@ -1124,6 +1129,7 @@ function saveToken() {
   authToken = document.getElementById("token").value;
   localStorage.setItem("hook-token", authToken);
   loadState();
+  loadHeartbeat();
 }
 
 function headers() {
@@ -1174,6 +1180,17 @@ function presetTitle(id) {
   return (T[LANG] && T[LANG][key]) || T.en[key] ? t(key) : id;
 }
 
+const TIMER_STEPS = [5, 15, 30, 60, 180]; // minutes
+
+function stepLabel(m) {
+  return m < 60 ? m + t("minute_short") : (m / 60) + t("hour_short");
+}
+
+function timerButtons(k, prefix) {
+  return TIMER_STEPS.map(m =>
+    `<button onclick="setTimer(${jsArg(k)}, ${m})">${prefix}${stepLabel(m)}</button>`).join("");
+}
+
 function renderCard(k, p) {
   const inv = isDevice(p);
   const hasPending = p.timer_duration && !p.disabled_until;
@@ -1207,41 +1224,19 @@ function renderCard(k, p) {
 
   const showTimerButtons = blocked;
 
-  const uM = t("minute_short");
-  const uH = t("hour_short");
   let timerRow = "";
-  if (hasPending) {
+  if (hasTimer) {
+    const status = hasPending
+      ? `<span class="countdown pending">${esc(t("waiting_router"))}</span>`
+      : `<span class="countdown" data-until="${p.disabled_until}"></span>`;
     timerRow = `<div class="timer-row timer-active">
-      <span class="countdown pending">${esc(t("waiting_router"))}</span>
-      <button class="cancel" onclick="cancelTimer('${esc(k)}')">${esc(t("btn_cancel"))}</button>
+      ${status}
+      <button class="cancel" onclick="cancelTimer(${jsArg(k)})">${esc(t(hasPending ? "btn_cancel" : "btn_revert"))}</button>
     </div>
-    <div class="timer-row extend-row">
-      <button onclick="setTimer('${esc(k)}', 5)">+5${uM}</button>
-      <button onclick="setTimer('${esc(k)}', 15)">+15${uM}</button>
-      <button onclick="setTimer('${esc(k)}', 30)">+30${uM}</button>
-      <button onclick="setTimer('${esc(k)}', 60)">+1${uH}</button>
-      <button onclick="setTimer('${esc(k)}', 180)">+3${uH}</button>
-    </div>`;
-  } else if (hasTimer) {
-    timerRow = `<div class="timer-row timer-active">
-      <span class="countdown" data-until="${p.disabled_until}"></span>
-      <button class="cancel" onclick="cancelTimer('${esc(k)}')">${esc(t("btn_revert"))}</button>
-    </div>
-    <div class="timer-row extend-row">
-      <button onclick="setTimer('${esc(k)}', 5)">+5${uM}</button>
-      <button onclick="setTimer('${esc(k)}', 15)">+15${uM}</button>
-      <button onclick="setTimer('${esc(k)}', 30)">+30${uM}</button>
-      <button onclick="setTimer('${esc(k)}', 60)">+1${uH}</button>
-      <button onclick="setTimer('${esc(k)}', 180)">+3${uH}</button>
-    </div>`;
+    <div class="timer-row extend-row">${timerButtons(k, "+")}</div>`;
   } else if (showTimerButtons) {
-    timerRow = `<div class="timer-row">
-      <button onclick="setTimer('${esc(k)}', 5)">5${uM}</button>
-      <button onclick="setTimer('${esc(k)}', 15)">15${uM}</button>
-      <button onclick="setTimer('${esc(k)}', 30)">30${uM}</button>
-      <button onclick="setTimer('${esc(k)}', 60)">1${uH}</button>
-      <button onclick="setTimer('${esc(k)}', 180)">3${uH}</button>
-      <button type="button" onclick="pickUntilTime('${esc(k)}')" title="${esc(t("picker_tooltip"))}">⏰ …</button>
+    timerRow = `<div class="timer-row">${timerButtons(k, "")}
+      <button type="button" onclick="pickUntilTime(${jsArg(k)})" title="${esc(t("picker_tooltip"))}">⏰ …</button>
     </div>`;
   }
 
@@ -1254,16 +1249,15 @@ function renderCard(k, p) {
         <div class="desc">${esc(p.description)}</div>
         <div class="badge-row"><span class="status-badge ${badgeClass}">${badgeText}</span>${routerSeen && !routerSeen.includes(k) ? ' <span class="status-badge norule">' + esc(t("status_norule")) + '</span>' : ''}</div>
       </div>
-      <label class="toggle${inv ? " device" : ""}" title="${toggleTitle}"><input type="checkbox" ${blocked ? "checked" : ""} onchange="toggleCard('${esc(k)}', this.checked)"><span class="slider"></span></label>
-      <button class="delete-btn" onclick="deleteParam('${esc(k)}')" title="${esc(t("delete_tooltip"))}">&times;</button>
+      <label class="toggle${inv ? " device" : ""}" title="${toggleTitle}"><input type="checkbox" ${blocked ? "checked" : ""} onchange="toggleCard(${jsArg(k)}, this.checked)"><span class="slider"></span></label>
+      <button class="delete-btn" onclick="deleteParam(${jsArg(k)})" title="${esc(t("delete_tooltip"))}">&times;</button>
     </div>
     ${inv ? renderSchedule(k, blocked) : ""}
     ${timerRow}
   </div>`;
 }
 
-function fmtMin(m) {
-  m = ((m % 1440) + 1440) % 1440;
+function fmtMin(m) { // minutes since midnight, 0..1440
   return String(Math.floor(m / 60)).padStart(2, "0") + ":" + String(m % 60).padStart(2, "0");
 }
 
@@ -1290,6 +1284,21 @@ function todayWindows(days, dow) {
   return out;
 }
 
+// Text for the next schedule change; windows reaching midnight continue
+// into tomorrow's first window (overnight ranges).
+function nextChange(wins, tomorrow, nowMin) {
+  const cur = wins.find(([a, b]) => nowMin >= a && nowMin < b);
+  if (cur) {
+    if (cur[1] < 1440) return t("sched_restrict_at", fmtMin(cur[1]));
+    const cont = tomorrow.find(([a]) => a === 0);
+    if (!cont) return t("sched_access_till_end");
+    return cont[1] >= 1440 ? t("sched_access_till_end") : t("sched_restrict_tomorrow", fmtMin(cont[1]));
+  }
+  const up = wins.find(([a]) => a > nowMin);
+  if (up) return t("sched_access_at", fmtMin(up[0]));
+  return tomorrow.length ? t("sched_access_tomorrow", fmtMin(tomorrow[0][0])) : t("sched_closed_rest");
+}
+
 function renderSchedule(k, active) {
   const sch = routerSchedule[k];
   if (!sch || !sch.days) return "";
@@ -1303,20 +1312,14 @@ function renderSchedule(k, active) {
   let times, next = "";
   if (!wins.length) times = t("sched_none");
   else if (wins.length === 1 && wins[0][0] === 0 && wins[0][1] >= 1440) times = t("sched_allday");
-  else times = wins.map(([a, b]) => fmtMin(a) + "–" + (b >= 1440 ? "24:00" : fmtMin(b))).join(", ");
+  else times = wins.map(([a, b]) => fmtMin(a) + "–" + fmtMin(b)).join(", ");
 
   if (!active) {
     next = t("sched_off");
   } else if ((sch.flags || "").includes("p")) {
     next = t("sched_router_paused");
   } else {
-    const cur = wins.find(([a, b]) => nowMin >= a && nowMin < b);
-    if (cur) {
-      next = cur[1] >= 1440 ? t("sched_access_till_end") : t("sched_restrict_at", fmtMin(cur[1]));
-    } else {
-      const up = wins.find(([a]) => a > nowMin);
-      next = up ? t("sched_access_at", fmtMin(up[0])) : t("sched_closed_rest");
-    }
+    next = nextChange(wins, todayWindows(sch.days, (dow + 1) % 7) || [], nowMin);
   }
   const segs = wins.map(([a, b]) =>
     `<div class="seg" style="left:${a / 14.4}%;width:${(b - a) / 14.4}%"></div>`).join("");
@@ -1367,10 +1370,10 @@ function renderGroupBlock(gid, keys) {
   if (blockedCount > 0) {
     actions = `<div class="group-actions">
       <span class="label">${esc(t("unblock_group"))}</span>
-      <button onclick="groupTimer('${esc(gid)}', 15)">15${uM}</button>
-      <button onclick="groupTimer('${esc(gid)}', 30)">30${uM}</button>
-      <button onclick="groupTimer('${esc(gid)}', 60)">1${uH}</button>
-      <button onclick="groupTimer('${esc(gid)}', 180)">3${uH}</button>
+      <button onclick="groupTimer(${jsArg(gid)}, 15)">15${uM}</button>
+      <button onclick="groupTimer(${jsArg(gid)}, 30)">30${uM}</button>
+      <button onclick="groupTimer(${jsArg(gid)}, 60)">1${uH}</button>
+      <button onclick="groupTimer(${jsArg(gid)}, 180)">3${uH}</button>
     </div>`;
   }
 
@@ -1380,7 +1383,7 @@ function renderGroupBlock(gid, keys) {
         <div class="group-title">${esc(groupTitle(gid))}</div>
         <div class="group-sub">${esc(t("services_count", total))} · ${esc(subState)}</div>
       </div>
-      <label class="toggle"><input type="checkbox" data-group-toggle="${esc(gid)}" ${toggleState === "all" ? "checked" : ""} onchange="toggleGroup('${esc(gid)}', this.checked)"><span class="slider"></span></label>
+      <label class="toggle"><input type="checkbox" data-group-toggle="${esc(gid)}" ${toggleState === "all" ? "checked" : ""} onchange="toggleGroup(${jsArg(gid)}, this.checked)"><span class="slider"></span></label>
     </div>
     ${actions}
     ${keys.map(k => renderCard(k, currentParams[k])).join("")}
@@ -1391,7 +1394,7 @@ function renderPresets() {
   const el = document.getElementById("presets");
   const ids = Object.keys(currentPresets).sort((a, b) => (currentPresets[a].order || 0) - (currentPresets[b].order || 0));
   el.innerHTML = ids.map(id =>
-    `<button class="preset-chip" onclick="applyPreset('${esc(id)}')">${esc(presetTitle(id))}</button>`
+    `<button class="preset-chip" onclick="applyPreset(${jsArg(id)})">${esc(presetTitle(id))}</button>`
   ).join("");
 }
 
@@ -1506,11 +1509,28 @@ function confirmTimePicker() {
   if (mins >= 1) setTimer(name, mins);
 }
 
-function esc(s) { const d = document.createElement("div"); d.textContent = s; return d.innerHTML; }
+const ESC = {"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"};
+function esc(s) { return String(s ?? "").replace(/[&<>"']/g, c => ESC[c]); }
+// A JS string literal safe inside an inline handler attribute: JSON-quote
+// first (the browser HTML-decodes the attribute before parsing the JS).
+function jsArg(s) { return esc(JSON.stringify(String(s))); }
 
 async function apiPost(url, body) {
-  const res = await fetch(url, {method: "POST", headers: headers(), body: JSON.stringify(body)});
-  if (res.ok) applyState(await res.json());
+  let res;
+  try {
+    res = await fetch(url, {method: "POST", headers: headers(), body: JSON.stringify(body)});
+  } catch (e) {
+    render(); // undo the optimistic checkbox flip
+    alert(t("err_connect"));
+    return false;
+  }
+  if (res.ok) {
+    applyState(await res.json());
+  } else {
+    render();
+    const msg = (await res.text().catch(() => "")).trim();
+    alert(t("err_status", res.status) + (msg ? "\n" + msg : ""));
+  }
   return res.ok;
 }
 
@@ -1607,18 +1627,21 @@ async function deleteParam(name) {
   if (res.ok) applyState(await res.json());
 }
 
+let expiryReloadAt = 0;
+
 function updateCountdowns() {
-  const els = document.querySelectorAll(".countdown[data-until]");
   const now = Math.floor(Date.now() / 1000);
-  els.forEach(el => {
-    const until = parseInt(el.dataset.until);
-    const remaining = until - now;
-    if (remaining <= 0) {
-      loadState();
-    } else {
-      el.textContent = formatCountdown(remaining);
-    }
+  let expired = false;
+  document.querySelectorAll(".countdown[data-until]").forEach(el => {
+    const remaining = parseInt(el.dataset.until) - now;
+    if (remaining <= 0) expired = true;
+    else el.textContent = formatCountdown(remaining);
   });
+  // The server restores expired timers within ~10s: poll at most every 3s
+  if (expired && now - expiryReloadAt >= 3) {
+    expiryReloadAt = now;
+    loadState();
+  }
 }
 
 function formatAge(sec) {
@@ -1772,7 +1795,7 @@ async function loadTemplates() {
         const more = tp.domains.length > 3 ? " " + t("tpl_more_domains", tp.domains.length - 3) : "";
         const action = tp.imported
           ? `<span class="tpl-done">${esc(t("tpl_imported"))}</span>`
-          : `<button onclick="importTemplates(['${esc(tp.id)}'])">${esc(t("tpl_add"))}</button>`;
+          : `<button onclick="importTemplates([${jsArg(tp.id)}])">${esc(t("tpl_add"))}</button>`;
         return `<div class="tpl-row">
           <div class="info">
             <div class="tpl-name">${esc(tp.title)}</div>

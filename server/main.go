@@ -3,14 +3,14 @@ package main
 import (
 	"context"
 	"embed"
-	"encoding/json"
-	"fmt"
 	"io/fs"
 	"log"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -20,27 +20,30 @@ import (
 //go:embed static
 var staticFiles embed.FS
 
-// Heartbeat tracks when MikroTik last fetched state
+// Heartbeat tracks when MikroTik last fetched state and what it reported.
 type Heartbeat struct {
 	mu            sync.RWMutex
 	lastSeen      time.Time
 	routerVersion string                 // script version reported by router
-	serverVersion string                 // script version extracted from .rsc on server
+	serverVersion string                 // script version extracted from .rsc on server ("" = never signal updates)
 	seenParams    []string               // hook tags the router found last cycle (X-Seen-Params)
 	kidSchedule   map[string]KidSchedule // kid-control schedules (X-Kid-Schedule)
 }
 
-func (h *Heartbeat) Touch(routerVersion string, seenParams []string, kidSchedule map[string]KidSchedule) {
+// Touch records a router fetch. Nil Seen/Kids mean "not reported" (older
+// script) and keep the previous value; empty non-nil values clear it.
+// Both are replaced wholesale and never mutated, so Info can share them.
+func (h *Heartbeat) Touch(rep RouterReport) {
 	h.mu.Lock()
+	defer h.mu.Unlock()
 	h.lastSeen = time.Now()
-	h.routerVersion = routerVersion
-	if seenParams != nil {
-		h.seenParams = seenParams
+	h.routerVersion = rep.Version
+	if rep.Seen != nil {
+		h.seenParams = rep.Seen
 	}
-	if kidSchedule != nil {
-		h.kidSchedule = kidSchedule
+	if rep.Kids != nil {
+		h.kidSchedule = rep.Kids
 	}
-	h.mu.Unlock()
 }
 
 type heartbeatResponse struct {
@@ -58,23 +61,35 @@ func (h *Heartbeat) Info() heartbeatResponse {
 		return heartbeatResponse{}
 	}
 	ts := h.lastSeen.Unix()
-	outdated := h.serverVersion != "" && h.routerVersion != h.serverVersion
-	seen := make([]string, len(h.seenParams))
-	copy(seen, h.seenParams)
 	return heartbeatResponse{
 		LastSeen:       &ts,
 		AgeSec:         int(time.Since(h.lastSeen).Seconds()),
-		ScriptOutdated: outdated,
-		SeenParams:     seen,
-		KidSchedule:    h.kidSchedule, // replaced wholesale on Touch, never mutated
+		ScriptOutdated: h.outdatedLocked(),
+		SeenParams:     h.seenParams,
+		KidSchedule:    h.kidSchedule,
 	}
 }
 
 func (h *Heartbeat) IsScriptOutdated() bool {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
+	return h.outdatedLocked()
+}
+
+func (h *Heartbeat) outdatedLocked() bool {
 	return h.serverVersion != "" && h.routerVersion != h.serverVersion
 }
+
+// app bundles the shared dependencies of all handlers.
+type app struct {
+	store *Store
+	audit *AuditLog
+	hb    *Heartbeat
+}
+
+// scriptPath is where the container keeps the router script (entrypoint.sh
+// substitutes HOST_IP/AUTH_TOKEN in it). SCRIPT_PATH overrides for local runs.
+var scriptPath = envOrDefault("SCRIPT_PATH", "/mikrotik/remote-hook.rsc")
 
 func main() {
 	listenAddr := envOrDefault("LISTEN_ADDR", ":8080")
@@ -90,119 +105,98 @@ func main() {
 		log.Fatal(err)
 	}
 
-	audit := NewAuditLog(filepath.Join(dataDir, "audit.json"), 2000)
-	hb := &Heartbeat{serverVersion: extractScriptVersion("/mikrotik/remote-hook.rsc")}
+	a := &app{
+		store: store,
+		audit: NewAuditLog(filepath.Join(dataDir, "audit.json"), 2000),
+		hb:    &Heartbeat{serverVersion: deployableScriptVersion(scriptPath, authToken)},
+	}
 
 	// Background ticker: revert params whose timer has expired
+	// (router fetches also restore first, see handleGetState).
 	go func() {
-		ticker := time.NewTicker(10 * time.Second)
-		for range ticker.C {
-			for _, name := range store.RestoreExpired() {
-				audit.Add(name, "expired", "таймер истёк")
-			}
+		for range time.Tick(10 * time.Second) {
+			a.restoreExpired()
 		}
 	}()
 
-	mux := http.NewServeMux()
+	srv := &http.Server{
+		Addr:              listenAddr,
+		Handler:           withAuth(authToken, limitBody(a.routes())),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
 
-	mux.HandleFunc("GET /api/state", func(w http.ResponseWriter, r *http.Request) {
-		handleGetState(w, r, store, hb)
-	})
-	mux.HandleFunc("POST /api/state", func(w http.ResponseWriter, r *http.Request) {
-		handleSetState(w, r, store, audit)
-	})
-	mux.HandleFunc("POST /api/group", func(w http.ResponseWriter, r *http.Request) {
-		handleSetGroup(w, r, store, audit)
-	})
-	mux.HandleFunc("POST /api/timer", func(w http.ResponseWriter, r *http.Request) {
-		handleTimer(w, r, store, audit)
-	})
-	mux.HandleFunc("POST /api/pause", func(w http.ResponseWriter, r *http.Request) {
-		handlePause(w, r, store, audit)
-	})
-	mux.HandleFunc("POST /api/resume", func(w http.ResponseWriter, r *http.Request) {
-		handleResume(w, r, store, audit)
-	})
-	mux.HandleFunc("POST /api/preset", func(w http.ResponseWriter, r *http.Request) {
-		handleApplyPreset(w, r, store, audit)
-	})
-	mux.HandleFunc("POST /api/params", func(w http.ResponseWriter, r *http.Request) {
-		handleAddParam(w, r, store, audit)
-	})
-	mux.HandleFunc("DELETE /api/params", func(w http.ResponseWriter, r *http.Request) {
-		handleDeleteParam(w, r, store, audit)
-	})
-	mux.HandleFunc("POST /api/groups", func(w http.ResponseWriter, r *http.Request) {
-		handleAddGroup(w, r, store)
-	})
-	mux.HandleFunc("DELETE /api/groups", func(w http.ResponseWriter, r *http.Request) {
-		handleDeleteGroup(w, r, store)
-	})
-
-	mux.HandleFunc("GET /api/templates", func(w http.ResponseWriter, r *http.Request) {
-		handleGetTemplates(w, r, store)
-	})
-	mux.HandleFunc("POST /api/templates/import", func(w http.ResponseWriter, r *http.Request) {
-		handleImportTemplates(w, r, store, audit)
-	})
-	mux.HandleFunc("GET /mikrotik/templates.rsc", func(w http.ResponseWriter, r *http.Request) {
-		handleTemplatesRsc(w, r, store)
-	})
-
-	mux.HandleFunc("GET /api/heartbeat", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(hb.Info())
-	})
-
-	mux.HandleFunc("GET /api/log", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(audit.Recent(50))
-	})
-
-	mux.HandleFunc("GET /api/stats", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		daysStr := r.URL.Query().Get("days")
-		if daysStr != "" {
-			days := 7
-			fmt.Sscanf(daysStr, "%d", &days)
-			if days < 1 {
-				days = 1
-			}
-			if days > 90 {
-				days = 90
-			}
-			json.NewEncoder(w).Encode(audit.StatsFiltered(days))
-		} else {
-			json.NewEncoder(w).Encode(audit.Stats())
-		}
-	})
-
-	// Serve MikroTik script for download
-	mux.HandleFunc("/mikrotik/remote-hook.rsc", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		http.ServeFile(w, r, "/mikrotik/remote-hook.rsc")
-	})
-
-	// Static files
-	staticFS, _ := fs.Sub(staticFiles, "static")
-	mux.Handle("/", http.FileServer(http.FS(staticFS)))
-
-	handler := withAuth(authToken, mux)
-
-	srv := &http.Server{Addr: listenAddr, Handler: handler}
-
+	done := make(chan struct{})
 	go func() {
 		sigCh := make(chan os.Signal, 1)
 		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 		<-sigCh
 		log.Println("shutting down...")
-		audit.Flush()
-		srv.Shutdown(context.Background())
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		srv.Shutdown(ctx) // finish in-flight requests first,
+		a.audit.Flush()   // then persist what they logged
+		close(done)
 	}()
 
 	log.Printf("listening on %s", listenAddr)
 	if err := srv.ListenAndServe(); err != http.ErrServerClosed {
 		log.Fatal(err)
+	}
+	<-done
+}
+
+func (a *app) routes() http.Handler {
+	mux := http.NewServeMux()
+
+	mux.HandleFunc("GET /api/state", a.handleGetState)
+	mux.HandleFunc("POST /api/state", a.handleSetState)
+	mux.HandleFunc("POST /api/group", a.handleSetGroup)
+	mux.HandleFunc("POST /api/timer", a.handleTimer)
+	mux.HandleFunc("POST /api/pause", a.handlePause)
+	mux.HandleFunc("POST /api/resume", a.handleResume)
+	mux.HandleFunc("POST /api/preset", a.handleApplyPreset)
+	mux.HandleFunc("POST /api/params", a.handleAddParam)
+	mux.HandleFunc("DELETE /api/params", a.handleDeleteParam)
+	mux.HandleFunc("POST /api/groups", a.handleAddGroup)
+	mux.HandleFunc("DELETE /api/groups", a.handleDeleteGroup)
+	mux.HandleFunc("GET /api/templates", a.handleGetTemplates)
+	mux.HandleFunc("POST /api/templates/import", a.handleImportTemplates)
+
+	mux.HandleFunc("GET /api/heartbeat", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, a.hb.Info())
+	})
+	mux.HandleFunc("GET /api/log", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, a.audit.Recent(50))
+	})
+	mux.HandleFunc("GET /api/stats", func(w http.ResponseWriter, r *http.Request) {
+		daysStr := r.URL.Query().Get("days")
+		if daysStr == "" {
+			writeJSON(w, a.audit.Stats())
+			return
+		}
+		days, err := strconv.Atoi(daysStr)
+		if err != nil {
+			days = 7
+		}
+		writeJSON(w, a.audit.StatsFiltered(min(max(days, 1), 90)))
+	})
+
+	mux.HandleFunc("GET /mikrotik/templates.rsc", a.handleTemplatesRsc)
+	// Router script download (install + auto-update)
+	mux.HandleFunc("/mikrotik/remote-hook.rsc", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		http.ServeFile(w, r, scriptPath)
+	})
+
+	staticFS, _ := fs.Sub(staticFiles, "static")
+	mux.Handle("/", http.FileServer(http.FS(staticFS)))
+	return mux
+}
+
+// restoreExpired reverts params whose timer ran out and audits them.
+func (a *app) restoreExpired() {
+	for _, name := range a.store.RestoreExpired() {
+		a.audit.Add(name, "expired", "таймер истёк")
 	}
 }
 
@@ -213,16 +207,36 @@ func envOrDefault(key, def string) string {
 	return def
 }
 
-// extractScriptVersion reads the .rsc file and extracts scriptVersion value.
-func extractScriptVersion(path string) string {
+// routerSafeToken: the token is pasted into a RouterOS string and an
+// http-header-field (comma = header separator), so quotes, $, \ and commas
+// would yield a broken script that auto-update would still install.
+var routerSafeToken = regexp.MustCompile(`^[A-Za-z0-9._~+=-]*$`)
+
+// deployableScriptVersion returns the script version to offer routers via
+// script_update, or "" (never signal an update) when the served script
+// would break the router: placeholders not substituted (container started
+// without HOST_IP) or a token RouterOS cannot carry.
+func deployableScriptVersion(path, token string) string {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		log.Printf("WARN: cannot read script %s: %v", path, err)
 		return ""
 	}
-	for _, line := range strings.Split(string(raw), "\n") {
+	if strings.Contains(string(raw), "your-server") {
+		log.Printf("WARN: %s still contains the your-server placeholder (HOST_IP unset?) — router auto-update disabled", path)
+		return ""
+	}
+	if !routerSafeToken.MatchString(token) {
+		log.Printf("WARN: AUTH_TOKEN contains characters unsafe for RouterOS (allowed: A-Z a-z 0-9 . _ ~ + = -) — router auto-update disabled")
+		return ""
+	}
+	return extractScriptVersion(string(raw))
+}
+
+// extractScriptVersion finds `:local scriptVersion "N"` in the script source.
+func extractScriptVersion(src string) string {
+	for _, line := range strings.Split(src, "\n") {
 		line = strings.TrimSpace(line)
-		// :local scriptVersion "1"
 		if strings.HasPrefix(line, ":local scriptVersion") {
 			q1 := strings.Index(line, "\"")
 			q2 := strings.LastIndex(line, "\"")

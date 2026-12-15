@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"log"
 	"os"
+	"path/filepath"
 	"sync"
 	"time"
 )
@@ -30,6 +31,25 @@ func (p Param) inverted() bool { return p.Kind == KindDevice }
 
 // blockedEnabled is the "restrictions active" value of Enabled for this param.
 func (p Param) blockedEnabled() bool { return !p.inverted() }
+
+// clearTimer drops pending/active timer state.
+// Timer pointers are never mutated in place: GetState hands out shallow
+// copies that are JSON-encoded outside the lock, so every change must
+// allocate a new value (see setPendingTimer).
+func (p *Param) clearTimer() {
+	p.DisabledUntil = nil
+	p.TimerDuration = nil
+	p.RevertEnabled = nil
+}
+
+// setPendingTimer sets Enabled now and restores revert when the timer
+// expires; the countdown starts once the router fetches (ActivatePendingTimers).
+func (p *Param) setPendingTimer(enabled, revert bool, durSec int64) {
+	p.Enabled = enabled
+	p.DisabledUntil = nil
+	p.TimerDuration = &durSec
+	p.RevertEnabled = &revert
+}
 
 type Group struct {
 	Title string `json:"title,omitempty"` // empty = UI translates well-known ids (games/video/social)
@@ -64,23 +84,48 @@ type Store struct {
 }
 
 func NewStore(path string) (*Store, error) {
-	s := &Store{
-		path: path,
-		data: State{Params: make(map[string]Param)},
-	}
-	if err := s.load(); err != nil && !os.IsNotExist(err) {
+	s := &Store{path: path}
+	raw, err := os.ReadFile(path)
+	switch {
+	case os.IsNotExist(err):
+	case err != nil:
 		return nil, err
+	default:
+		if err := json.Unmarshal(raw, &s.data); err != nil {
+			// Keep the broken file for manual recovery instead of dying in a
+			// restart loop; start from an empty (seeded) state.
+			bak := path + ".bak"
+			log.Printf("ERROR: %s is corrupt (%v), moved to %s", path, err, bak)
+			os.Rename(path, bak)
+			s.data = State{}
+		}
+	}
+	if s.data.Params == nil {
+		s.data.Params = make(map[string]Param)
 	}
 	s.migrate()
 	return s, nil
 }
 
-func (s *Store) load() error {
-	raw, err := os.ReadFile(s.path)
+// writeFileAtomic writes via a temp file + rename so a crash or full disk
+// never leaves a truncated file behind.
+func writeFileAtomic(path string, raw []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp*")
 	if err != nil {
 		return err
 	}
-	return json.Unmarshal(raw, &s.data)
+	defer os.Remove(tmp.Name()) // no-op after a successful rename
+	if _, err := tmp.Write(raw); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmp.Name(), 0644); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
 }
 
 // migrate fills fields introduced after v1 state files and seeds defaults.
@@ -135,7 +180,7 @@ func (s *Store) save() {
 		log.Printf("ERROR: failed to marshal state: %v", err)
 		return
 	}
-	if err := os.WriteFile(s.path, raw, 0644); err != nil {
+	if err := writeFileAtomic(s.path, raw); err != nil {
 		log.Printf("ERROR: failed to write %s: %v", s.path, err)
 	}
 }
@@ -167,9 +212,7 @@ func (s *Store) setParamLocked(name string, enabled bool) bool {
 		return false
 	}
 	p.Enabled = enabled
-	p.DisabledUntil = nil // clear timer on manual toggle
-	p.TimerDuration = nil
-	p.RevertEnabled = nil
+	p.clearTimer() // manual toggle cancels any timer
 	s.data.Params[name] = p
 	return true
 }
@@ -218,20 +261,21 @@ func (s *Store) tempReleaseLocked(name string, durSec int64) (bool, bool) {
 	}
 	extended := false
 
+	// Extensions allocate new values — never mutate the shared pointers.
 	if p.DisabledUntil != nil {
 		// Active timer — extend directly (router already applied)
-		*p.DisabledUntil += durSec
+		until := *p.DisabledUntil + durSec
+		p.DisabledUntil = &until
 		extended = true
 	} else if p.TimerDuration != nil {
 		// Pending timer — add to pending duration
-		*p.TimerDuration += durSec
+		pending := *p.TimerDuration + durSec
+		p.TimerDuration = &pending
 		extended = true
 	} else {
 		// New timer — release restrictions, revert to blocked state on expiry
 		revert := p.blockedEnabled()
-		p.Enabled = !revert
-		p.TimerDuration = &durSec
-		p.RevertEnabled = &revert
+		p.setPendingTimer(!revert, revert, durSec)
 	}
 
 	s.data.Params[name] = p
@@ -281,12 +325,7 @@ func (s *Store) PauseDevices(dur time.Duration) []string {
 		if p.Kind != KindDevice || !p.Enabled {
 			continue // already restricted (or not a device) — leave as is
 		}
-		revert := true
-		d := durSec
-		p.Enabled = false
-		p.DisabledUntil = nil
-		p.TimerDuration = &d
-		p.RevertEnabled = &revert
+		p.setPendingTimer(false, true, durSec)
 		s.data.Params[k] = p
 		paused = append(paused, k)
 	}
@@ -310,9 +349,7 @@ func (s *Store) ResumeDevices() []string {
 			continue // restricted manually, not by pause — leave as is
 		}
 		p.Enabled = true
-		p.DisabledUntil = nil
-		p.TimerDuration = nil
-		p.RevertEnabled = nil
+		p.clearTimer()
 		s.data.Params[k] = p
 		resumed = append(resumed, k)
 	}
@@ -392,8 +429,7 @@ func (s *Store) RestoreExpired() []string {
 			} else {
 				p.Enabled = p.blockedEnabled() // pre-revert_enabled timers
 			}
-			p.DisabledUntil = nil
-			p.RevertEnabled = nil
+			p.clearTimer()
 			s.data.Params[k] = p
 			changed = true
 			restored = append(restored, k)

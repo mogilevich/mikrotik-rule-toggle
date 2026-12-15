@@ -38,10 +38,12 @@ go test ./server/
 
 ## Architecture
 
-- `server/main.go` — HTTP server setup, routing (Go 1.22 method patterns), heartbeat, script version check, graceful shutdown (SIGINT/SIGTERM)
-- `server/handlers.go` — all HTTP handlers + auth middleware; router (by User-Agent) gets params-only `/api/state` response so the .rsc substring parser never sees groups/presets keys
+- `server/main.go` — `app` struct (store/audit/heartbeat) + routes, heartbeat (`RouterReport`), deployable script version check, graceful shutdown (SIGINT/SIGTERM → Shutdown → audit Flush)
+- `server/handlers.go` — HTTP handlers as `app` methods, auth + body-limit middleware, name validation, router header parsing; router (by User-Agent) gets a name→enabled-only `/api/state` response
+- `server/kidschedule.go` — `X-Kid-Schedule` parser
 - `server/state.go` — `Store` (RWMutex + JSON file): params with kind/group, groups, presets, timers with `revert_enabled`, group fan-out ops, `PauseDevices`/`ResumeDevices`, `ApplyPreset`, v1→v2 migration (`migrate()`)
 - `server/state_test.go` — migration, group toggle/timer, timer revert direction, pause/resume, presets
+- `server/handlers_test.go`, `kidschedule_test.go`, `rsc_test.go` — router view, header parsing, validation, races (`go test -race`), .rsc invariants
 - `server/templates.go` — service blocking template catalog (domains + CIDR ranges per service, grouped) + idempotent RouterOS import script generator (`/mikrotik/templates.rsc`); app-side import goes through `AddParam` (state-preserving)
 - `server/audit.go` — `AuditLog` with buffered writes (5s flush), RWMutex, graceful Flush(), daily analytics
 - `server/static/index.html` — single-page vanilla JS PWA, pull-to-refresh, countdown timers, bar charts
@@ -52,7 +54,7 @@ go test ./server/
 
 - `entrypoint.sh` — replaces `your-server` and `token` placeholders in .rsc with `HOST_IP` and `AUTH_TOKEN` env at container startup
 - `Dockerfile` — multi-stage build (golang → alpine)
-- `.github/workflows/build.yml` — CI: builds Docker image, pushes to ghcr.io on push to master
+- `.github/workflows/build.yml` — CI: `go vet` + `go test -race`, then builds Docker image and pushes to ghcr.io on push to master
 - `Makefile` — `make up/down/logs/pull/restart/build-local`, auto-detects host IP via `ip route` (Linux) or `ipconfig` (macOS)
 
 Single `main` package, no internal packages. Static files embedded via `//go:embed`. MikroTik scripts served from disk (`/mikrotik/` in container, copied via Dockerfile).
@@ -79,12 +81,16 @@ Single `main` package, no internal packages. Static files embedded via `//go:emb
 - Template rules are kid-scoped: drop rules carry `src-address-list=kids-devices`; the script syncs that list every cycle from kid-control devices bound to `hook:*` users (MAC → DHCP lease → IP), marking its entries `kc:auto` (manual entries untouched)
 - Template DNS layer is a SENSOR, not a blocker: always-on `dns/static type=FWD match-subdomain=yes address-list=blocked-<id>` harvesters (tag `tpl:<id>`, ROS ≥ 7.8) feed every resolved subdomain IP into the lists while answering normally — covers rotating CDN subdomains apex-FQDN resolution misses. NEVER tag harvesters `hook:` (the toggle cycle would flip them) and NEVER generate NXDOMAIN — it is LAN-wide and poisons the router's own FQDN resolution; the generated script removes legacy NXDOMAIN entries and adds missing kids scope (migration)
 - SNI enforcement: per-domain `tls-host=*<domain>` tcp/443 drop rules share the service's `hook:<id>` tag (toggle together with the main rule); a permanent `tpl:quic-block` rule drops udp/443 for kids so browsers fall back to TCP TLS where SNI is visible. Because several filter rules share one hook tag, existence guards in the generated script must be SPECIFIC (`&& dst-address-list=...` / `&& tls-host=...`), never just the comment
-- Kid schedule report: script reads `/ip/kid-control` users tagged `hook:*` every cycle and sends `X-Kid-Schedule: <param>/<flags>/<mon>/…/<sun>` (users `;`-joined, flags d/p/b, day = `start-end` minutes `+`-joined incl. `tur-*`, `""` = no access, `?` = unparseable; header dropped if it has a comma/colon or ≥900 chars). Server parses it (`kidschedule.go`) into `/api/heartbeat` `kid_schedule`; UI renders today's windows + 24h bar + next change on device cards (browser clock = router TZ assumed)
+- Kid schedule report: script reads `/ip/kid-control` users tagged `hook:*` every cycle and sends `X-Kid-Schedule: <param>/<flags>/<mon>/…/<sun>` (users `;`-joined, flags d/p, day = `start-end` minutes `+`-joined incl. `tur-*`, `""` = no access, `?` = unparseable, `-` = no users; unsafe names skipped, users past a 600-char cap left out). Server parses it (`kidschedule.go`) into `/api/heartbeat` `kid_schedule`; UI renders today's windows + 24h bar + next change on device cards (browser clock = router TZ assumed)
+- "-" header value = "router checked, nothing found" (server clears stale data); an absent header = not reported (old script / first run) and keeps the previous value
+- Param names / group ids are validated server-side (`^[A-Za-z0-9_.-]{1,64}$`, reserved: params/enabled/templates_hash/script_update/_temp-block); the router gets ONLY `{"name":{"enabled":bool}}` — the `.rsc` substring lookup must never see descriptions/groups
+- Auto-update safety: the server never signals `script_update` if the served script still has the `your-server` placeholder or AUTH_TOKEN has RouterOS-unsafe chars; the script also refuses a download containing the placeholder. `server/rsc_test.go` checks .rsc invariants (EOF marker last line, every http-header-field part is a header) — CI runs it before pushing the image
 - Rule inventory: script collects all `hook:` tags found during the scan and reports them NEXT cycle via `X-Seen-Params` header; server exposes them in `/api/heartbeat` (`seen_params`), UI flags params missing on the router
 
 ## Key Design Decisions
 
-- State stored as JSON file (`data/state.json`), audit log in `data/audit.json` (max 2000 entries, buffered 5s)
+- State stored as JSON file (`data/state.json`), audit log in `data/audit.json` (max 2000 entries, buffered 5s); writes are atomic (temp + rename), a corrupt file is moved to `.bak` instead of crashing
+- Timer pointers in `Param` are never mutated in place (snapshots from `GetState` share them) — use `setPendingTimer`/`clearTimer` or allocate new values
 - Auth: optional Bearer token via `AUTH_TOKEN` env; applies only to `/api/*` routes
 - UI stores token in localStorage
 - Timer: `TempRelease` creates pending timer (`timer_duration`); countdown starts only after router fetches state (`disabled_until`). Active timers can be extended. `revert_enabled` stores the state to restore on expiry — timers work in both directions (release AND restrict, e.g. device pause)
