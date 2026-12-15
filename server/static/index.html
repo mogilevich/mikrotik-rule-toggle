@@ -166,6 +166,18 @@
   .status-badge.allowed  { background: rgba(52,199,89,.12); color: var(--green); }
   .status-badge.timer    { background: rgba(255,149,0,.12); color: var(--orange); }
   .status-badge.schedule { background: rgba(0,122,255,.12); color: var(--blue); }
+  .sched { margin-top: 10px; font-size: 12px; color: var(--text2); }
+  .sched .sched-line { display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .sched .sched-times { color: var(--text1); font-variant-numeric: tabular-nums; }
+  .sched .sched-next { font-weight: 600; color: var(--blue); }
+  .sched-bar { position: relative; height: 8px; margin-top: 6px; border-radius: 4px; background: rgba(255,59,48,.18); overflow: hidden; }
+  .sched-bar .seg { position: absolute; top: 0; bottom: 0; background: var(--green); opacity: .75; }
+  .sched-bar .now { position: absolute; top: -2px; bottom: -2px; width: 2px; margin-left: -1px; background: var(--text1); }
+  .sched-ticks { display: flex; justify-content: space-between; font-size: 10px; color: var(--text3); margin-top: 2px; font-variant-numeric: tabular-nums; }
+  .sched.off { opacity: .55; }
+  .sched.off .sched-bar { background: var(--sep); }
+  .sched.off .sched-bar .seg { background: var(--text3); }
+  .sched.off .sched-next { color: var(--text2); font-weight: 400; }
   .status-badge.norule   { background: rgba(255,59,48,.12); color: var(--red); border: 1px dashed rgba(255,59,48,.4); }
 
   .type-label {
@@ -881,6 +893,16 @@ const T = {
     tpl_router_hint: "Router rules are auto-imported within a minute after adding (script v22+). Manual import of the full catalog:",
     tpl_more_domains: "+{0} more",
     status_norule: "no rule on router",
+    sched_today: "Today",
+    sched_allday: "access all day",
+    sched_none: "no access",
+    sched_unknown: "schedule not recognized",
+    sched_restrict_at: "restricted from {0}",
+    sched_access_at: "access from {0}",
+    sched_access_till_end: "access until end of day",
+    sched_closed_rest: "closed until end of day",
+    sched_off: "schedule not applied — restrictions lifted",
+    sched_router_paused: "paused on router",
     section_devices: "Devices",
     section_other: "Other",
     group_games: "Games",
@@ -972,6 +994,16 @@ const T = {
     tpl_router_hint: "Правила на роутере создаются автоматически в течение минуты после добавления (скрипт v22+). Ручной импорт всего каталога:",
     tpl_more_domains: "+{0} ещё",
     status_norule: "нет правила на роутере",
+    sched_today: "Сегодня",
+    sched_allday: "доступ весь день",
+    sched_none: "без доступа",
+    sched_unknown: "расписание не распознано",
+    sched_restrict_at: "ограничение с {0}",
+    sched_access_at: "доступ с {0}",
+    sched_access_till_end: "доступ до конца дня",
+    sched_closed_rest: "закрыто до конца дня",
+    sched_off: "расписание не действует — ограничения сняты",
+    sched_router_paused: "пауза на роутере",
     section_devices: "Устройства",
     section_other: "Прочее",
     group_games: "Игры",
@@ -1055,6 +1087,7 @@ let currentGroups = {};
 let currentPresets = {};
 let newParamKind = "service";
 let routerSeen = null; // hook tags present on the router, null = not reported yet
+let routerSchedule = {}; // device param -> {flags, days[mon..sun]} from kid-control (X-Kid-Schedule)
 document.getElementById("token").value = authToken;
 
 function applyStaticI18n() {
@@ -1224,7 +1257,73 @@ function renderCard(k, p) {
       <label class="toggle${inv ? " device" : ""}" title="${toggleTitle}"><input type="checkbox" ${blocked ? "checked" : ""} onchange="toggleCard('${esc(k)}', this.checked)"><span class="slider"></span></label>
       <button class="delete-btn" onclick="deleteParam('${esc(k)}')" title="${esc(t("delete_tooltip"))}">&times;</button>
     </div>
+    ${inv ? renderSchedule(k, blocked) : ""}
     ${timerRow}
+  </div>`;
+}
+
+function fmtMin(m) {
+  m = ((m % 1440) + 1440) % 1440;
+  return String(Math.floor(m / 60)).padStart(2, "0") + ":" + String(m % 60).padStart(2, "0");
+}
+
+// Today's allowed windows (minutes), sorted and merged. Overnight ranges
+// (end < start) split at midnight; yesterday's spill-over counts too.
+// Returns null if today's schedule is unknown.
+function todayWindows(days, dow) {
+  const today = days[dow];
+  if (today == null) return null;
+  const yest = days[(dow + 6) % 7] || [];
+  const raw = [];
+  for (const [a, b] of today) {
+    if (b > a) raw.push([a, b]);
+    else if (b < a) raw.push([a, 1440]);
+  }
+  for (const [a, b] of yest) if (b < a && b > 0) raw.push([0, b]);
+  raw.sort((x, y) => x[0] - y[0]);
+  const out = [];
+  for (const r of raw) {
+    const last = out[out.length - 1];
+    if (last && r[0] <= last[1]) last[1] = Math.max(last[1], r[1]);
+    else out.push([r[0], r[1]]);
+  }
+  return out;
+}
+
+function renderSchedule(k, active) {
+  const sch = routerSchedule[k];
+  if (!sch || !sch.days) return "";
+  const now = new Date();
+  const dow = (now.getDay() + 6) % 7; // mon = 0
+  const nowMin = now.getHours() * 60 + now.getMinutes();
+  const wins = todayWindows(sch.days, dow);
+  if (wins == null) {
+    return `<div class="sched off"><div class="sched-line"><span>${esc(t("sched_today"))}: ${esc(t("sched_unknown"))}</span></div></div>`;
+  }
+  let times, next = "";
+  if (!wins.length) times = t("sched_none");
+  else if (wins.length === 1 && wins[0][0] === 0 && wins[0][1] >= 1440) times = t("sched_allday");
+  else times = wins.map(([a, b]) => fmtMin(a) + "–" + (b >= 1440 ? "24:00" : fmtMin(b))).join(", ");
+
+  if (!active) {
+    next = t("sched_off");
+  } else if ((sch.flags || "").includes("p")) {
+    next = t("sched_router_paused");
+  } else {
+    const cur = wins.find(([a, b]) => nowMin >= a && nowMin < b);
+    if (cur) {
+      next = cur[1] >= 1440 ? t("sched_access_till_end") : t("sched_restrict_at", fmtMin(cur[1]));
+    } else {
+      const up = wins.find(([a]) => a > nowMin);
+      next = up ? t("sched_access_at", fmtMin(up[0])) : t("sched_closed_rest");
+    }
+  }
+  const segs = wins.map(([a, b]) =>
+    `<div class="seg" style="left:${a / 14.4}%;width:${(b - a) / 14.4}%"></div>`).join("");
+  return `<div class="sched${active ? "" : " off"}">
+    <div class="sched-line"><span>${esc(t("sched_today"))}: <span class="sched-times">${esc(times)}</span></span><span class="sched-next">${esc(next)}</span></div>
+    <div class="sched-bar">${segs}<div class="now" style="left:${nowMin / 14.4}%"></div></div>
+    <div class="sched-ticks"><span>0</span><span>6</span><span>12</span><span>18</span><span>24</span></div>
   </div>`;
 }
 
@@ -1556,8 +1655,10 @@ async function loadHeartbeat() {
     const scriptWarn = data.script_outdated ? '<span class="script-warn" title="' + esc(t("script_outdated")) + '">⚠</span>' : '';
     el.innerHTML = `<div class="router-dot ${dotClass}"></div><span class="router-time">${timeText}</span>${scriptWarn}`;
     const seen = data.seen_params && data.seen_params.length ? data.seen_params : null;
-    if (JSON.stringify(seen) !== JSON.stringify(routerSeen)) {
+    const sched = data.kid_schedule || {};
+    if (JSON.stringify(seen) !== JSON.stringify(routerSeen) || JSON.stringify(sched) !== JSON.stringify(routerSchedule)) {
       routerSeen = seen;
+      routerSchedule = sched;
       render();
     }
   } catch(e) {}

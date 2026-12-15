@@ -24,26 +24,31 @@ var staticFiles embed.FS
 type Heartbeat struct {
 	mu            sync.RWMutex
 	lastSeen      time.Time
-	routerVersion string   // script version reported by router
-	serverVersion string   // script version extracted from .rsc on server
-	seenParams    []string // hook tags the router found last cycle (X-Seen-Params)
+	routerVersion string                 // script version reported by router
+	serverVersion string                 // script version extracted from .rsc on server
+	seenParams    []string               // hook tags the router found last cycle (X-Seen-Params)
+	kidSchedule   map[string]KidSchedule // kid-control schedules (X-Kid-Schedule)
 }
 
-func (h *Heartbeat) Touch(routerVersion string, seenParams []string) {
+func (h *Heartbeat) Touch(routerVersion string, seenParams []string, kidSchedule map[string]KidSchedule) {
 	h.mu.Lock()
 	h.lastSeen = time.Now()
 	h.routerVersion = routerVersion
 	if seenParams != nil {
 		h.seenParams = seenParams
 	}
+	if kidSchedule != nil {
+		h.kidSchedule = kidSchedule
+	}
 	h.mu.Unlock()
 }
 
 type heartbeatResponse struct {
-	LastSeen       *int64   `json:"last_seen"`                 // unix timestamp, nil = never
-	AgeSec         int      `json:"age_sec"`                   // seconds since last seen
-	ScriptOutdated bool     `json:"script_outdated,omitempty"` // true if router script != server script
-	SeenParams     []string `json:"seen_params,omitempty"`     // hook tags present on the router
+	LastSeen       *int64                 `json:"last_seen"`                 // unix timestamp, nil = never
+	AgeSec         int                    `json:"age_sec"`                   // seconds since last seen
+	ScriptOutdated bool                   `json:"script_outdated,omitempty"` // true if router script != server script
+	SeenParams     []string               `json:"seen_params,omitempty"`     // hook tags present on the router
+	KidSchedule    map[string]KidSchedule `json:"kid_schedule,omitempty"`    // device param -> router schedule
 }
 
 func (h *Heartbeat) Info() heartbeatResponse {
@@ -61,6 +66,7 @@ func (h *Heartbeat) Info() heartbeatResponse {
 		AgeSec:         int(time.Since(h.lastSeen).Seconds()),
 		ScriptOutdated: outdated,
 		SeenParams:     seen,
+		KidSchedule:    h.kidSchedule, // replaced wholesale on Touch, never mutated
 	}
 }
 

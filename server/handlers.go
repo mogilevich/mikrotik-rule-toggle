@@ -42,7 +42,11 @@ func handleGetState(w http.ResponseWriter, r *http.Request, store *Store, hb *He
 	if h := r.Header.Get("X-Seen-Params"); h != "" {
 		seen = strings.Split(h, ";")
 	}
-	hb.Touch(r.Header.Get("X-Script-Version"), seen)
+	var kids map[string]KidSchedule
+	if h := r.Header.Get("X-Kid-Schedule"); h != "" {
+		kids = parseKidSchedule(h)
+	}
+	hb.Touch(r.Header.Get("X-Script-Version"), seen, kids)
 	store.ActivatePendingTimers()
 	// Router view: params only — the .rsc JSON parser searches substrings,
 	// extra top-level keys (groups/presets) must not reach it. params go

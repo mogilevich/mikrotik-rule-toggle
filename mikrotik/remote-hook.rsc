@@ -26,7 +26,7 @@
 # --- Configuration (edit these) ---
 :local url "http://your-server:8080/api/state"
 :local token ""
-:local scriptVersion "24"
+:local scriptVersion "25"
 
 # Set by applyRule when a /ip/dns/static entry actually changes state.
 # Used after the main scan to flush DNS cache at most once per cycle.
@@ -55,11 +55,72 @@
     }
 }
 
+# X-Kid-Schedule reports the schedule of kid-control users tagged hook:*
+# so the UI can show today's allowed windows. Per user:
+#   <param>/<flags>/<mon>/<tue>/<wed>/<thu>/<fri>/<sat>/<sun>
+# users ";"-joined, flags: d=disabled p=paused b=blocked (now), a day is
+# "<startMin>-<endMin>" ranges "+"-joined (allowed + tur-* unlimited),
+# "" = no access that day, "?" = unparseable. Only [0-9a-z/;+?-] plus
+# param names — NEVER a comma (header separator) or colon. Any failure
+# here only drops the header, the fetch must still run.
+:local kidHdr ""
+:do {
+    :local rangeMin do={
+        :local r [:tostr $v]
+        :if ([:len $r] = 0) do={ :return "" }
+        :local dash [:find $r "-"]
+        :if ([:typeof $dash] != "num") do={ :return "?" }
+        :local a [:totime [:pick $r 0 $dash]]
+        :local b [:totime [:pick $r ($dash + 1) [:len $r]]]
+        :if ([:typeof $a] != "time") do={ :return "?" }
+        :if ([:typeof $b] != "time") do={ :return "?" }
+        :return (([:tonum $a] / 60) . "-" . ([:tonum $b] / 60))
+    }
+    :local kidAll ""
+    :foreach kid in=[/ip/kid-control find where name~"hook:"] do={
+        :local rec [/ip/kid-control get $kid]
+        :local kname [:tostr ($rec->"name")]
+        :local kpos [:find $kname "hook:"]
+        :local kstart ($kpos + 5)
+        :local kend [:find $kname " " $kstart]
+        :if ([:typeof $kend] != "num") do={ :set kend [:len $kname] }
+        :local kparam [:pick $kname $kstart $kend]
+        :local kflags ""
+        :if ([:tostr ($rec->"disabled")] = "true") do={ :set kflags ($kflags . "d") }
+        :if ([:tostr ($rec->"paused")] = "true") do={ :set kflags ($kflags . "p") }
+        :if ([:tostr ($rec->"blocked")] = "true") do={ :set kflags ($kflags . "b") }
+        :local kline "$kparam/$kflags"
+        :foreach kday in={"mon";"tue";"wed";"thu";"fri";"sat";"sun"} do={
+            :local kmain [$rangeMin v=($rec->$kday)]
+            :local ktur [$rangeMin v=($rec->("tur-" . $kday))]
+            :local kval $kmain
+            :if ([:len $ktur] > 0) do={
+                :if ([:len $kval] > 0) do={ :set kval ($kval . "+") }
+                :set kval ($kval . $ktur)
+            }
+            :set kline ($kline . "/" . $kval)
+        }
+        :if ([:len $kidAll] > 0) do={ :set kidAll ($kidAll . ";") }
+        :set kidAll ($kidAll . $kline)
+    }
+    :if ([:len $kidAll] > 0) do={
+        :if ([:len $kidAll] < 900) do={
+            :if ([:typeof [:find $kidAll ","]] != "num") do={
+                :if ([:typeof [:find $kidAll ":"]] != "num") do={
+                    :set kidHdr ",X-Kid-Schedule: $kidAll"
+                }
+            }
+        }
+    }
+} on-error={
+    :log warning "remote-hook: kid-control schedule report failed"
+}
+
 :do {
     :if ($token != "") do={
-        :set content ([/tool/fetch url=$url http-header-field="Authorization: Bearer $token,X-Script-Version: $scriptVersion$seenHdr" output=user as-value duration=10]->"data")
+        :set content ([/tool/fetch url=$url http-header-field="Authorization: Bearer $token,X-Script-Version: $scriptVersion$seenHdr$kidHdr" output=user as-value duration=10]->"data")
     } else={
-        :set content ([/tool/fetch url=$url http-header-field="X-Script-Version: $scriptVersion$seenHdr" output=user as-value duration=10]->"data")
+        :set content ([/tool/fetch url=$url http-header-field="X-Script-Version: $scriptVersion$seenHdr$kidHdr" output=user as-value duration=10]->"data")
     }
 } on-error={
     :log warning "remote-hook: failed to fetch state from $url"
