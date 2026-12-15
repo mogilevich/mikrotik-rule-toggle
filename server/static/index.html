@@ -179,6 +179,16 @@
   .sched.off .sched-bar { background: var(--sep); }
   .sched.off .sched-bar .seg { background: var(--text3); }
   .sched.off .sched-next { color: var(--text2); font-weight: 400; }
+  .sched .sched-line.toggle-week { cursor: pointer; user-select: none; -webkit-tap-highlight-color: transparent; }
+  .sched .chev { display: inline-block; margin-left: 4px; color: var(--text3); transition: transform .2s; }
+  .sched .chev.open { transform: rotate(90deg); }
+  .sched-week { margin-top: 10px; display: grid; grid-template-columns: 26px 1fr auto; gap: 6px 8px; align-items: center; }
+  .sched-week .wd { font-size: 11px; color: var(--text2); text-transform: capitalize; }
+  .sched-week .wd.today { color: var(--text1); font-weight: 700; }
+  .sched-week .sched-bar { margin-top: 0; height: 6px; }
+  .sched-week .wt { font-size: 11px; color: var(--text2); font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
+  .sched-week .wt.today { color: var(--text1); }
+  .sched-clock { margin-top: 6px; font-size: 10px; color: var(--text3); }
   .status-badge.norule   { background: rgba(255,59,48,.12); color: var(--red); border: 1px dashed rgba(255,59,48,.4); }
 
   .type-label {
@@ -895,6 +905,23 @@ const T = {
     tpl_more_domains: "+{0} more",
     status_norule: "no rule on router",
     sched_today: "Today",
+    sched_week_hint: "tap for the week",
+    sched_clock_router: "router time {0}",
+    sched_clock_browser: "device time {0} (router clock not reported)",
+    log_group_on: "blocked",
+    log_group_off: "allowed",
+    log_timer: "for {0}",
+    log_timer_extend: "+{0}",
+    log_pause: "paused for {0} ({1} devices)",
+    log_resume: "pause lifted ({0} devices)",
+    log_preset: "applied ({0} rules)",
+    log_import: "imported {0} services",
+    log_target_group: "group",
+    log_target_preset: "preset",
+    log_target_templates: "templates",
+    dur_min: "{0} min",
+    dur_h: "{0} h",
+    dur_hm: "{0}h {1}m",
     sched_allday: "access all day",
     sched_none: "no access",
     sched_unknown: "schedule not recognized",
@@ -998,6 +1025,23 @@ const T = {
     tpl_more_domains: "+{0} ещё",
     status_norule: "нет правила на роутере",
     sched_today: "Сегодня",
+    sched_week_hint: "неделя — нажмите",
+    sched_clock_router: "время роутера {0}",
+    sched_clock_browser: "время устройства {0} (роутер не прислал часы)",
+    log_group_on: "включена",
+    log_group_off: "выключена",
+    log_timer: "на {0}",
+    log_timer_extend: "+на {0}",
+    log_pause: "пауза {0} ({1} устр.)",
+    log_resume: "пауза снята ({0} устр.)",
+    log_preset: "применён ({0} правил)",
+    log_import: "импортировано {0} сервисов",
+    log_target_group: "группа",
+    log_target_preset: "пресет",
+    log_target_templates: "шаблоны",
+    dur_min: "{0} мин",
+    dur_h: "{0} ч",
+    dur_hm: "{0}ч {1}м",
     sched_allday: "доступ весь день",
     sched_none: "без доступа",
     sched_unknown: "расписание не распознано",
@@ -1093,6 +1137,8 @@ let currentPresets = {};
 let newParamKind = "service";
 let routerSeen = null; // hook tags present on the router, null = not reported yet
 let routerSchedule = {}; // device param -> {flags, days[mon..sun]} from kid-control (X-Kid-Schedule)
+let routerClock = null;  // {dow, min, at: performance.now()} — router wall clock when the heartbeat arrived
+const weekOpen = new Set(); // device params with the week view expanded
 document.getElementById("token").value = authToken;
 
 function applyStaticI18n() {
@@ -1299,34 +1345,66 @@ function nextChange(wins, tomorrow, nowMin) {
   return tomorrow.length ? t("sched_access_tomorrow", fmtMin(tomorrow[0][0])) : t("sched_closed_rest");
 }
 
+// "Now" for schedules: the router's clock (its timezone is what kid-control
+// uses), advanced by local elapsed time; falls back to the browser clock.
+function scheduleNow() {
+  if (routerClock) {
+    const total = routerClock.min + Math.floor((performance.now() - routerClock.at) / 60000);
+    return {dow: (routerClock.dow + Math.floor(total / 1440)) % 7, min: total % 1440, router: true};
+  }
+  const d = new Date();
+  return {dow: (d.getDay() + 6) % 7, min: d.getHours() * 60 + d.getMinutes(), router: false};
+}
+
+function weekdayName(dow) { // mon = 0; 2024-01-01 was a Monday
+  return new Date(2024, 0, 1 + dow).toLocaleDateString(LANG === "ru" ? "ru-RU" : "en-US", {weekday: "short"});
+}
+
+function windowsText(wins) {
+  if (wins == null) return t("sched_unknown");
+  if (!wins.length) return t("sched_none");
+  if (wins.length === 1 && wins[0][0] === 0 && wins[0][1] >= 1440) return t("sched_allday");
+  return wins.map(([a, b]) => fmtMin(a) + "–" + fmtMin(b)).join(", ");
+}
+
+function schedBar(wins, nowMin) {
+  const segs = (wins || []).map(([a, b]) =>
+    `<div class="seg" style="left:${a / 14.4}%;width:${(b - a) / 14.4}%"></div>`).join("");
+  const now = nowMin == null ? "" : `<div class="now" style="left:${nowMin / 14.4}%"></div>`;
+  return `<div class="sched-bar">${segs}${now}</div>`;
+}
+
+function toggleWeek(k) {
+  if (weekOpen.has(k)) weekOpen.delete(k); else weekOpen.add(k);
+  render();
+}
+
 function renderSchedule(k, active) {
   const sch = routerSchedule[k];
   if (!sch || !sch.days) return "";
-  const now = new Date();
-  const dow = (now.getDay() + 6) % 7; // mon = 0
-  const nowMin = now.getHours() * 60 + now.getMinutes();
-  const wins = todayWindows(sch.days, dow);
-  if (wins == null) {
-    return `<div class="sched off"><div class="sched-line"><span>${esc(t("sched_today"))}: ${esc(t("sched_unknown"))}</span></div></div>`;
-  }
-  let times, next = "";
-  if (!wins.length) times = t("sched_none");
-  else if (wins.length === 1 && wins[0][0] === 0 && wins[0][1] >= 1440) times = t("sched_allday");
-  else times = wins.map(([a, b]) => fmtMin(a) + "–" + fmtMin(b)).join(", ");
+  const now = scheduleNow();
+  const wins = todayWindows(sch.days, now.dow);
+  let next;
+  if (!active) next = t("sched_off");
+  else if ((sch.flags || "").includes("p")) next = t("sched_router_paused");
+  else if (wins == null) next = "";
+  else next = nextChange(wins, todayWindows(sch.days, (now.dow + 1) % 7) || [], now.min);
 
-  if (!active) {
-    next = t("sched_off");
-  } else if ((sch.flags || "").includes("p")) {
-    next = t("sched_router_paused");
-  } else {
-    next = nextChange(wins, todayWindows(sch.days, (dow + 1) % 7) || [], nowMin);
+  const open = weekOpen.has(k);
+  let week = "";
+  if (open) {
+    const rows = [0, 1, 2, 3, 4, 5, 6].map(d => {
+      const w = todayWindows(sch.days, d);
+      const cls = d === now.dow ? " today" : "";
+      return `<span class="wd${cls}">${esc(weekdayName(d))}</span>${schedBar(w, d === now.dow ? now.min : null)}<span class="wt${cls}">${esc(windowsText(w))}</span>`;
+    }).join("");
+    const clock = t(now.router ? "sched_clock_router" : "sched_clock_browser", weekdayName(now.dow) + " " + fmtMin(now.min));
+    week = `<div class="sched-week">${rows}</div><div class="sched-clock">${esc(clock)}</div>`;
   }
-  const segs = wins.map(([a, b]) =>
-    `<div class="seg" style="left:${a / 14.4}%;width:${(b - a) / 14.4}%"></div>`).join("");
   return `<div class="sched${active ? "" : " off"}">
-    <div class="sched-line"><span>${esc(t("sched_today"))}: <span class="sched-times">${esc(times)}</span></span><span class="sched-next">${esc(next)}</span></div>
-    <div class="sched-bar">${segs}<div class="now" style="left:${nowMin / 14.4}%"></div></div>
-    <div class="sched-ticks"><span>0</span><span>6</span><span>12</span><span>18</span><span>24</span></div>
+    <div class="sched-line toggle-week" onclick="toggleWeek(${jsArg(k)})" title="${esc(t("sched_week_hint"))}"><span>${esc(t("sched_today"))}: <span class="sched-times">${esc(windowsText(wins))}</span><span class="chev${open ? " open" : ""}">›</span></span><span class="sched-next">${esc(next)}</span></div>
+    ${open ? "" : schedBar(wins, now.min) + '<div class="sched-ticks"><span>0</span><span>6</span><span>12</span><span>18</span><span>24</span></div>'}
+    ${week}
   </div>`;
 }
 
@@ -1679,6 +1757,7 @@ async function loadHeartbeat() {
     el.innerHTML = `<div class="router-dot ${dotClass}"></div><span class="router-time">${timeText}</span>${scriptWarn}`;
     const seen = data.seen_params && data.seen_params.length ? data.seen_params : null;
     const sched = data.kid_schedule || {};
+    routerClock = data.router_clock ? {dow: data.router_clock.dow, min: data.router_clock.min, at: performance.now()} : null;
     if (JSON.stringify(seen) !== JSON.stringify(routerSeen) || JSON.stringify(sched) !== JSON.stringify(routerSchedule)) {
       routerSeen = seen;
       routerSchedule = sched;
@@ -1687,27 +1766,39 @@ async function loadHeartbeat() {
   } catch(e) {}
 }
 
-function translateLogDetail(detail) {
-  if (LANG === "ru") return detail;
-  const fixed = {
-    "включён": t("log_toggle_on"),
-    "выключен": t("log_toggle_off"),
-    "таймер истёк": t("log_expired"),
-    "создан": t("log_added"),
-    "удалён": t("log_deleted"),
-  };
-  if (fixed[detail]) return fixed[detail];
-  // Timer durations: "на 30 мин", "на 1 ч", "на 1ч 30м", optionally +-prefixed
-  const m = detail.match(/^(\+)?на\s+(.+)$/);
-  if (m) {
-    const prefix = m[1] || "";
-    let rest = m[2]
-      .replace(/(\d+)\s*мин/g, "$1 min")
-      .replace(/(\d+)\s*ч/g, "$1h")
-      .replace(/(\d+)\s*м(?!\p{L})/gu, "$1m");
-    return prefix + rest;
+function fmtDuration(m) {
+  if (m < 60) return t("dur_min", m);
+  return m % 60 ? t("dur_hm", Math.floor(m / 60), m % 60) : t("dur_h", m / 60);
+}
+
+// Who an audit entry / stats row is about.
+function logTargetLabel(target, id) {
+  switch (target) {
+    case "group": return t("log_target_group") + " " + groupTitle(id);
+    case "preset": return t("log_target_preset") + " " + presetTitle(id);
+    case "devices": return t("section_devices");
+    case "templates": return t("log_target_templates");
+    default: return id;
   }
-  return detail;
+}
+
+// Entries are structured (action + on/minutes/count); legacy entries the
+// server could not convert keep their original text in detail.
+function logText(e) {
+  if (e.detail) return e.detail;
+  const group = e.target === "group";
+  switch (e.action) {
+    case "toggle": return t(e.on ? (group ? "log_group_on" : "log_toggle_on") : (group ? "log_group_off" : "log_toggle_off"));
+    case "timer": return t(e.extend ? "log_timer_extend" : "log_timer", fmtDuration(e.minutes || 0));
+    case "expired": return t("log_expired");
+    case "add": return t("log_added");
+    case "delete": return t("log_deleted");
+    case "pause": return t("log_pause", fmtDuration(e.minutes || 0), e.count || 0);
+    case "resume": return t("log_resume", e.count || 0);
+    case "preset": return t("log_preset", e.count || 0);
+    case "import": return t("log_import", e.count || 0);
+    default: return e.action;
+  }
 }
 
 async function loadLog() {
@@ -1720,7 +1811,7 @@ async function loadLog() {
     el.innerHTML = entries.map(e => {
       const d = new Date(e.time * 1000);
       const timeStr = String(d.getDate()).padStart(2,"0") + "." + String(d.getMonth()+1).padStart(2,"0") + " " + String(d.getHours()).padStart(2,"0") + ":" + String(d.getMinutes()).padStart(2,"0");
-      return `<li><span class="log-time">${timeStr}</span> <span class="log-param">${esc(e.param)}</span> <span class="log-action">${esc(translateLogDetail(e.detail))}</span></li>`;
+      return `<li><span class="log-time">${timeStr}</span> <span class="log-param">${esc(logTargetLabel(e.target, e.param))}</span> <span class="log-action">${esc(logText(e))}</span></li>`;
     }).join("");
   } catch(e) {}
 }
@@ -1761,7 +1852,7 @@ async function loadStats(days) {
 
       return `<div class="chart-card">
         <div class="chart-header">
-          <span class="chart-name">${esc(k)}</span>
+          <span class="chart-name">${esc(logTargetLabel(p.target, p.id || k))}</span>
           <span class="chart-summary">${esc(t("stats_times", p.total_timers))} · ${esc(timeStr)}</span>
         </div>
         <div class="chart-bars">${barsHtml}</div>

@@ -178,4 +178,3 @@ func TestDeployableScriptVersion(t *testing.T) {
 		t.Errorf("placeholder must disable updates, got %q", v)
 	}
 }
-

@@ -3,6 +3,7 @@ package main
 import (
 	"strconv"
 	"strings"
+	"time"
 )
 
 // KidSchedule is the kid-control schedule of one device param as reported
@@ -65,4 +66,41 @@ func keepRunes(s, allowed string) string {
 		}
 		return -1
 	}, s)
+}
+
+// RouterClock is the router's local wall clock at the time of a fetch.
+type RouterClock struct {
+	Dow int `json:"dow"` // day of week, monday = 0 (kid-control day order)
+	Min int `json:"min"` // minutes since local midnight
+}
+
+// parseRouterClock decodes X-Router-Clock "<date>/<hour>/<minute>", date as
+// RouterOS prints it: "2026-12-15" (7.10+) or "dec/15/2026" (older).
+func parseRouterClock(h string) (RouterClock, bool) {
+	f := strings.Split(h, "/")
+	if len(f) < 3 {
+		return RouterClock{}, false
+	}
+	hour, err1 := strconv.Atoi(f[len(f)-2])
+	minute, err2 := strconv.Atoi(f[len(f)-1])
+	if err1 != nil || err2 != nil || hour < 0 || hour > 23 || minute < 0 || minute > 59 {
+		return RouterClock{}, false
+	}
+	date := strings.Join(f[:len(f)-2], "/")
+	var day time.Time
+	var err error
+	if day, err = time.Parse("2006-01-02", date); err != nil {
+		if day, err = time.Parse("Jan/02/2006", date); err != nil {
+			return RouterClock{}, false
+		}
+	}
+	return RouterClock{Dow: (int(day.Weekday()) + 6) % 7, Min: hour*60 + minute}, true
+}
+
+// advance returns the clock moved forward by d (wrapping days).
+func (c RouterClock) advance(d time.Duration) RouterClock {
+	total := c.Min + int(d/time.Minute)
+	c.Dow = (c.Dow + total/1440) % 7
+	c.Min = total % 1440
+	return c
 }

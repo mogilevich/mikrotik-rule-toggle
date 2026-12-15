@@ -3,6 +3,7 @@ package main
 import (
 	"reflect"
 	"testing"
+	"time"
 )
 
 func TestParseKidSchedule(t *testing.T) {
@@ -82,5 +83,28 @@ func TestHeartbeatTouchReplaceAndKeep(t *testing.T) {
 	info = hb.Info()
 	if len(info.SeenParams) != 0 || len(info.KidSchedule) != 0 {
 		t.Fatalf("empty report must clear data: %+v", info)
+	}
+}
+
+func TestParseRouterClock(t *testing.T) {
+	cases := map[string]RouterClock{
+		"2026-12-15/19/30":  {Dow: 1, Min: 19*60 + 30}, // Tuesday
+		"dec/14/2026/0/5":   {Dow: 0, Min: 5},          // Monday, old date format
+		"Dec/20/2026/23/59": {Dow: 6, Min: 23*60 + 59}, // Sunday
+	}
+	for h, want := range cases {
+		if got, ok := parseRouterClock(h); !ok || got != want {
+			t.Errorf("parseRouterClock(%q) = %+v %v, want %+v", h, got, ok, want)
+		}
+	}
+	for _, bad := range []string{"", "2026-12-15", "2026-12-15/24/00", "2026-12-15/1/60", "x/y/z", "2026-13-01/1/1"} {
+		if _, ok := parseRouterClock(bad); ok {
+			t.Errorf("parseRouterClock(%q) should fail", bad)
+		}
+	}
+	// advance wraps past midnight and the week
+	c := RouterClock{Dow: 6, Min: 1430}.advance(15 * time.Minute)
+	if c != (RouterClock{Dow: 0, Min: 5}) {
+		t.Errorf("advance = %+v", c)
 	}
 }

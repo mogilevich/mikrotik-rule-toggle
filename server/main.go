@@ -28,6 +28,7 @@ type Heartbeat struct {
 	serverVersion string                 // script version extracted from .rsc on server ("" = never signal updates)
 	seenParams    []string               // hook tags the router found last cycle (X-Seen-Params)
 	kidSchedule   map[string]KidSchedule // kid-control schedules (X-Kid-Schedule)
+	routerClock   *RouterClock           // router wall clock at lastSeen (X-Router-Clock)
 }
 
 // Touch records a router fetch. Nil Seen/Kids mean "not reported" (older
@@ -44,6 +45,7 @@ func (h *Heartbeat) Touch(rep RouterReport) {
 	if rep.Kids != nil {
 		h.kidSchedule = rep.Kids
 	}
+	h.routerClock = rep.Clock // nil when not reported: the UI falls back to its own clock
 }
 
 type heartbeatResponse struct {
@@ -52,6 +54,7 @@ type heartbeatResponse struct {
 	ScriptOutdated bool                   `json:"script_outdated,omitempty"` // true if router script != server script
 	SeenParams     []string               `json:"seen_params,omitempty"`     // hook tags present on the router
 	KidSchedule    map[string]KidSchedule `json:"kid_schedule,omitempty"`    // device param -> router schedule
+	RouterClock    *RouterClock           `json:"router_clock,omitempty"`    // router local day/minute NOW (advanced since lastSeen)
 }
 
 func (h *Heartbeat) Info() heartbeatResponse {
@@ -61,7 +64,13 @@ func (h *Heartbeat) Info() heartbeatResponse {
 		return heartbeatResponse{}
 	}
 	ts := h.lastSeen.Unix()
+	var clock *RouterClock
+	if h.routerClock != nil {
+		c := h.routerClock.advance(time.Since(h.lastSeen))
+		clock = &c
+	}
 	return heartbeatResponse{
+		RouterClock:    clock,
 		LastSeen:       &ts,
 		AgeSec:         int(time.Since(h.lastSeen).Seconds()),
 		ScriptOutdated: h.outdatedLocked(),
@@ -196,7 +205,7 @@ func (a *app) routes() http.Handler {
 // restoreExpired reverts params whose timer ran out and audits them.
 func (a *app) restoreExpired() {
 	for _, name := range a.store.RestoreExpired() {
-		a.audit.Add(name, "expired", "таймер истёк")
+		a.audit.Log(AuditEntry{Param: name, Action: "expired"})
 	}
 }
 

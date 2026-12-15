@@ -27,7 +27,7 @@
 # --- Configuration (edit these) ---
 :local url "http://your-server:8080/api/state"
 :local token ""
-:local scriptVersion "26"
+:local scriptVersion "27"
 
 # Set by applyRule when a /ip/dns/static entry actually changes state.
 # Used after the main scan to flush DNS cache at most once per cycle.
@@ -132,11 +132,31 @@
     :log warning "remote-hook: kid-control schedule report failed"
 }
 
+# X-Router-Clock: the router's local date and time as "<date>/<H>/<M>" so the
+# UI computes "today"/"now" for the schedule in the router's timezone. The
+# date is sent as RouterOS prints it ("2026-12-15", older "dec/15/2026");
+# the server derives the weekday. No colons: hours and minutes are split
+# out of the time string. Any failure only drops the header.
+:local clockHdr ""
+:do {
+    :local cdate [:tostr [/system/clock get date]]
+    :local ctime [:tostr [/system/clock get time]]
+    :local c1 [:find $ctime ":"]
+    :if ([:typeof $c1] = "num") do={
+        :local chour [:pick $ctime 0 $c1]
+        :local cmin [:pick $ctime ($c1 + 1) ($c1 + 3)]
+        :local cval "$cdate/$chour/$cmin"
+        :if ($cval ~ "^[A-Za-z0-9/-]+\$") do={
+            :set clockHdr ",X-Router-Clock: $cval"
+        }
+    }
+} on-error={}
+
 :do {
     :if ($token != "") do={
-        :set content ([/tool/fetch url=$url http-header-field="Authorization: Bearer $token,X-Script-Version: $scriptVersion$seenHdr$kidHdr" output=user as-value duration=10]->"data")
+        :set content ([/tool/fetch url=$url http-header-field="Authorization: Bearer $token,X-Script-Version: $scriptVersion$seenHdr$kidHdr$clockHdr" output=user as-value duration=10]->"data")
     } else={
-        :set content ([/tool/fetch url=$url http-header-field="X-Script-Version: $scriptVersion$seenHdr$kidHdr" output=user as-value duration=10]->"data")
+        :set content ([/tool/fetch url=$url http-header-field="X-Script-Version: $scriptVersion$seenHdr$kidHdr$clockHdr" output=user as-value duration=10]->"data")
     }
 } on-error={
     :log warning "remote-hook: failed to fetch state from $url"

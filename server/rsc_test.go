@@ -39,7 +39,7 @@ func TestRouterScriptInvariants(t *testing.T) {
 		}
 	}
 	// Header fragments appended to http-header-field must start with ",Name: "
-	for _, m := range regexp.MustCompile(`:set (seenHdr|kidHdr) "([^"]*)"`).FindAllStringSubmatch(src, -1) {
+	for _, m := range regexp.MustCompile(`:set (seenHdr|kidHdr|clockHdr) "([^"]*)"`).FindAllStringSubmatch(src, -1) {
 		if !strings.HasPrefix(m[2], ",X-") || strings.Count(m[2], ",") != 1 {
 			t.Errorf("%s fragment %q must be exactly one \",X-...\" header", m[1], m[2])
 		}

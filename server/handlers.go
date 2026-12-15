@@ -86,6 +86,7 @@ type RouterReport struct {
 	Version string
 	Seen    []string               // nil = header absent (old script)
 	Kids    map[string]KidSchedule // nil = header absent (old script)
+	Clock   *RouterClock           // nil = absent or unparseable
 }
 
 // parseRouterReport decodes the router's request headers. "-" is the
@@ -100,6 +101,9 @@ func parseRouterReport(r *http.Request) RouterReport {
 	}
 	if h := r.Header.Get("X-Kid-Schedule"); h != "" {
 		rep.Kids = parseKidSchedule(h)
+	}
+	if c, ok := parseRouterClock(r.Header.Get("X-Router-Clock")); ok {
+		rep.Clock = &c
 	}
 	return rep
 }
@@ -138,13 +142,6 @@ func (a *app) handleGetState(w http.ResponseWriter, r *http.Request) {
 	}{rp, templatesHash(importedTemplates(params)), a.hb.IsScriptOutdated()})
 }
 
-func onOff(enabled bool, on, off string) string {
-	if enabled {
-		return on
-	}
-	return off
-}
-
 func (a *app) handleSetState(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Name    string `json:"name"`
@@ -161,7 +158,7 @@ func (a *app) handleSetState(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "param not found", http.StatusNotFound)
 		return
 	}
-	a.audit.Add(req.Name, "toggle", onOff(req.Enabled, "включён", "выключен"))
+	a.audit.Log(AuditEntry{Param: req.Name, Action: "toggle", On: &req.Enabled})
 	a.writeState(w)
 }
 
@@ -181,7 +178,7 @@ func (a *app) handleSetGroup(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "group is empty or not found", http.StatusNotFound)
 		return
 	}
-	a.audit.Add("группа "+req.Name, "toggle", onOff(req.Enabled, "включена", "выключена"))
+	a.audit.Log(AuditEntry{Target: TargetGroup, Param: req.Name, Action: "toggle", On: &req.Enabled})
 	a.writeState(w)
 }
 
@@ -207,14 +204,14 @@ func (a *app) handleTimer(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "group is empty or not found", http.StatusNotFound)
 			return
 		}
-		a.audit.Add("группа "+req.Group, "timer", formatDuration(req.Minutes))
+		a.audit.Log(AuditEntry{Target: TargetGroup, Param: req.Group, Action: "timer", Minutes: req.Minutes})
 	} else {
 		found, extended := a.store.TempRelease(req.Name, dur)
 		if !found {
 			http.Error(w, "param not found", http.StatusNotFound)
 			return
 		}
-		a.audit.Add(req.Name, "timer", onOff(extended, "+", "")+formatDuration(req.Minutes))
+		a.audit.Log(AuditEntry{Param: req.Name, Action: "timer", Minutes: req.Minutes, Extend: extended})
 	}
 	a.writeState(w)
 }
@@ -228,7 +225,7 @@ func (a *app) handlePause(w http.ResponseWriter, r *http.Request) {
 	}
 	paused := a.store.PauseDevices(time.Duration(req.Minutes) * time.Minute)
 	if len(paused) > 0 {
-		a.audit.Add("устройства", "pause", fmt.Sprintf("пауза %s (%d устр.)", strings.TrimPrefix(formatDuration(req.Minutes), "на "), len(paused)))
+		a.audit.Log(AuditEntry{Target: TargetDevices, Action: "pause", Minutes: req.Minutes, Count: len(paused)})
 	}
 	a.writeState(w)
 }
@@ -236,7 +233,7 @@ func (a *app) handlePause(w http.ResponseWriter, r *http.Request) {
 func (a *app) handleResume(w http.ResponseWriter, r *http.Request) {
 	resumed := a.store.ResumeDevices()
 	if len(resumed) > 0 {
-		a.audit.Add("устройства", "resume", fmt.Sprintf("пауза снята (%d устр.)", len(resumed)))
+		a.audit.Log(AuditEntry{Target: TargetDevices, Action: "resume", Count: len(resumed)})
 	}
 	a.writeState(w)
 }
@@ -253,19 +250,8 @@ func (a *app) handleApplyPreset(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "preset not found", http.StatusNotFound)
 		return
 	}
-	a.audit.Add("пресет "+req.Name, "preset", fmt.Sprintf("применён (%d правил)", count))
+	a.audit.Log(AuditEntry{Target: TargetPreset, Param: req.Name, Action: "preset", Count: count})
 	a.writeState(w)
-}
-
-func formatDuration(minutes int) string {
-	switch {
-	case minutes < 60:
-		return fmt.Sprintf("на %d мин", minutes)
-	case minutes%60 == 0:
-		return fmt.Sprintf("на %d ч", minutes/60)
-	default:
-		return fmt.Sprintf("на %dч %dм", minutes/60, minutes%60)
-	}
 }
 
 func (a *app) handleAddParam(w http.ResponseWriter, r *http.Request) {
@@ -283,7 +269,7 @@ func (a *app) handleAddParam(w http.ResponseWriter, r *http.Request) {
 		req.Kind = KindDevice
 	}
 	a.store.AddParam(req.Name, req.Description, req.Kind, req.Group)
-	a.audit.Add(req.Name, "add", "создан")
+	a.audit.Log(AuditEntry{Param: req.Name, Action: "add"})
 	a.writeState(w)
 }
 
@@ -297,7 +283,7 @@ func (a *app) handleDeleteParam(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "param not found", http.StatusNotFound)
 		return
 	}
-	a.audit.Add(name, "delete", "удалён")
+	a.audit.Log(AuditEntry{Param: name, Action: "delete"})
 	a.writeState(w)
 }
 
@@ -333,7 +319,7 @@ func (a *app) handleImportTemplates(w http.ResponseWriter, r *http.Request) {
 	for _, t := range templates {
 		a.store.AddParam(t.ID, t.Title, KindService, t.Group)
 	}
-	a.audit.Add("шаблоны", "import", fmt.Sprintf("импортировано %d сервисов", len(templates)))
+	a.audit.Log(AuditEntry{Target: TargetTemplates, Action: "import", Count: len(templates)})
 	a.writeState(w)
 }
 
